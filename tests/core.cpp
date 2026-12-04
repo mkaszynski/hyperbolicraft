@@ -69,7 +69,7 @@ void world() {
         "Signed layers use floor-divided slab ownership");
     for (auto y = -30; y < 34; ++y) {
         check(first.get(direct, y) == second.get(alternate, y),
-            "Density, decoration and materials are independent of approach and generation order");
+            "Decoration and materials are independent of approach and generation order");
     }
     check(first.chunk_owner(direct) == first.chunk_owner(alternate), "Paths share the same chunk ownership");
     const auto far = straight(500);
@@ -92,21 +92,23 @@ void world() {
     check(first.get(alternate, -80000000) == Material::air, "Negative edits survive eviction");
     check(first.get(alternate, 80000000) == Material::planks, "Positive edits survive eviction");
 
-    int cave_columns{};
-    std::unordered_set<std::int64_t> elevations;
+    int tree_columns{};
     for (const auto& tile : neighborhood(origin, 4)) {
-        const auto top = first.surface(tile.frame);
-        elevations.insert(top);
-        bool solid_seen = false;
-        bool cave_seen = false;
-        for (auto y = top; y >= top-40; --y) {
-            if (first.density(tile.frame, y) > 0) solid_seen = true;
-            else if (solid_seen) cave_seen = true;
+        check(first.get(tile.frame, ground_layer) == Material::grass, "Every column has the same ground height");
+        for (auto y = ground_layer-1; y >= ground_layer-40; --y) {
+            check(solid(first.get(tile.frame, y)), "Underground is solid without generated caves");
         }
-        cave_columns += cave_seen;
+        const auto above = first.get(tile.frame, ground_layer+1);
+        tree_columns += above == Material::wood || above == Material::pine_wood || above == Material::jungle_wood;
     }
-    check(elevations.size() >= 8, "Terrain sample has meaningful height variation");
-    check(cave_columns >= 10, "Terrain sample contains enclosed density breaks");
+    check(tree_columns > 0, "A flat ground plane still supports trees");
+    second.set(alternate, -1, Material::air);
+    second.set(alternate, 16, Material::planks);
+    std::array<Material, 43> bulk{};
+    second.read_column(direct, -22, bulk);
+    for (int i = 0; i < static_cast<int>(bulk.size()); ++i) {
+        check(bulk[i] == second.get(alternate, i-22), "Bulk meshing reads include edits across slab seams");
+    }
 }
 
 void crafting() {
@@ -165,9 +167,15 @@ void play() {
     check(game.player.tile.center == root.center && !game.intersects(game.player),
         "Swept body stops at a side wall");
     const auto lower = game.player.feet.layer;
-    for (int i = 0; i < 12; ++i) game.tick({0, 0, i == 0}, 1.0/120);
-    check(game.player.feet.relative_to(lower) > .48, "Jump uses an ordinary vertical displacement");
-    for (int i = 0; i < 100; ++i) game.tick({}, 1.0/120);
+    game.tick({0, 0, true}, 1.0/120);
+    check(std::abs(game.player.vertical_speed+gravity/120-std::sqrt(108.0)) < 1e-9,
+        "Jump uses Hypercraft's launch speed and gravity");
+    double apex{};
+    for (int i = 0; i < 100; ++i) {
+        game.tick({}, 1.0/120);
+        apex = std::max(apex, game.player.feet.relative_to(lower));
+    }
+    check(std::abs(apex-1.5) < .01, "Apex reaches 1.5 blocks at the native timestep");
     check(game.player.grounded && game.player.feet.layer == lower, "Player returns to the same ordinary layer");
 
     game.world.set(forward, 101, Material::air);
@@ -176,6 +184,21 @@ void play() {
     check(game.player.tile.center != root.center && game.player.feet.layer == lower, "Horizontal crossing keeps one vertical grid");
     check(outside_face({game.player.view[0][0], game.player.view[1][0], game.player.view[2][0]}) < 0,
         "Continuous pose stays inside its rebased tile");
+}
+
+void wall_slide() {
+    Game game(12);
+    const Frame root;
+    const auto wall = root.across(0);
+    for (int y = ground_layer+1; y <= ground_layer+3; ++y) game.world.set(wall, y, Material::stone);
+    game.player.view = compose(boost(.19, -.23), yaw(.65));
+    const auto start = game.player.view[2][0];
+    for (int step = 0; step < 13; ++step) game.tick({0, 1}, 1.0/120);
+    check(game.player.tile.center == root.center && !game.intersects(game.player),
+        "Walking forward at an angle does not penetrate a wall");
+    check(game.player.view[2][0]-start > .29, "Walking forward at an angle slides along the wall");
+    const auto x = game.player.view[1][0]/game.player.view[0][0];
+    check(x > .17 && x < .30, "Slide removes the normal component while keeping sideways motion");
 }
 
 void saves() {
@@ -210,6 +233,22 @@ void saves() {
     bool rejected{};
     try { static_cast<void>(load_game(path, 1)); } catch (const std::runtime_error&) { rejected = true; }
     check(rejected, "Corrupt saves are rejected");
+
+    const auto legacy_path = folder/"legacy.hcraft";
+    Game legacy(31);
+    legacy.player.feet = {ground_layer-14, .2};
+    legacy.world.set(legacy.player.tile, ground_layer+4, Material::planks);
+    save_game(legacy_path, legacy);
+    std::ifstream current(legacy_path);
+    std::string fixture{std::istreambuf_iterator<char>(current), {}};
+    current.close();
+    fixture[fixture.find(' ')+1] = '1';
+    std::ofstream(legacy_path, std::ios::trunc) << fixture;
+    auto converted = load_game(legacy_path, 0);
+    check(converted.player.feet.layer >= ground_layer+1 && !converted.intersects(converted.player),
+        "An old cave save lifts a buried player clear of the flat ground");
+    check(converted.world.get(legacy.player.tile, ground_layer+4) == Material::planks,
+        "Flattening an old save preserves edits");
     std::filesystem::remove_all(folder);
 }
 
@@ -221,6 +260,7 @@ int main() {
         world();
         crafting();
         play();
+        wall_slide();
         saves();
         std::cout << "Topology, terrain, crafting, collision, targeting and persistence passed.\n";
     } catch (const std::exception& error) {

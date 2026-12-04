@@ -26,10 +26,12 @@ constexpr int atlas_width = 576;
 constexpr int atlas_height = 18;
 constexpr int atlas_stride = 18;
 constexpr int tile_pixels = 16;
-constexpr int view_tiles = 6;
+constexpr int view_tiles = 5;
+constexpr int mesh_columns_per_frame = 24;
+constexpr std::size_t mesh_cache_limit = 1200;
 constexpr int tessellation = 4;
-constexpr double fog_near = 3.1;
-constexpr double fog_far = 6.0;
+constexpr double fog_near = 2.7;
+constexpr double fog_far = 4.8;
 constexpr std::int64_t view_height = 15;
 constexpr std::array<float, 3> sky{0.61F, 0.75F, 0.83F};
 
@@ -75,21 +77,24 @@ struct Vert {
     float red, green, blue, alpha;
 };
 
-struct Mesh {
-    Frame anchor;
+struct View {
     std::int64_t level{};
-    std::uint64_t revision{};
     std::vector<NearbyTile> columns;
-    std::vector<Vert> solid;
-    std::vector<Vert> water;
     std::size_t next_column{};
 };
 
+struct ColumnGeometry {
+    std::vector<Vert> solid;
+    std::vector<Vert> water;
+};
+
 struct Batch {
+    Frame frame;
+    std::array<Tile, 4> neighbors;
     GLuint buffer{};
     GLsizei solids{};
     GLsizei water{};
-    Mesh mesh;
+    std::uint64_t touched{};
 };
 
 Matrix orientation(const Frame& from, const Frame& to) {
@@ -107,7 +112,7 @@ Matrix orientation(const Frame& from, const Frame& to) {
     return result;
 }
 
-const NearbyTile* find_tile(const Mesh& mesh, const Frame& tile) {
+const NearbyTile* find_tile(const View& mesh, const Frame& tile) {
     const auto found = std::ranges::find_if(mesh.columns, [&](const auto& column) {
         return column.frame.center == tile.center;
     });
@@ -178,47 +183,50 @@ bool occludes(Material material) {
     return solid(material) && material != Material::leaves;
 }
 
-void build_column(World& world, Mesh& mesh, const NearbyTile& column) {
-    const double distance = std::acosh(std::max(1.0, column.local[0][0]))/edge_length;
-    if (distance > fog_far + 1) return;
-    const auto points = grid(column.local);
-    std::array<Frame, 4> neighbors{};
-    for (int face = 0; face < 4; ++face) neighbors[face] = column.frame.across(face);
-    Material below = world.get(column.frame, mesh.level-view_height-1);
-    Material current = world.get(column.frame, mesh.level-view_height);
-    for (auto y = mesh.level-view_height; y <= mesh.level+view_height; ++y) {
-        const auto above = world.get(column.frame, y+1);
+ColumnGeometry build_column(World& world, const Frame& frame, const std::array<Frame, 4>& neighbors,
+    std::int64_t level) {
+    static const auto points = grid(identity);
+    constexpr auto height = 2*view_height+3;
+    const auto first = level-view_height-1;
+    std::array<Material, height> column{};
+    world.read_column(frame, first, column);
+    if (std::ranges::all_of(column, [](Material material) { return material == Material::air; })) return {};
+
+    std::array<std::array<Material, height>, 4> adjoining{};
+    for (int side = 0; side < 4; ++side) world.read_column(neighbors[side], first, adjoining[side]);
+    const auto key = TileHash{}(frame.center);
+    ColumnGeometry mesh;
+    for (std::size_t layer = 1; layer < column.size()-1; ++layer) {
+        const auto current = column[layer];
+        if (current == Material::air) continue;
+        const auto y = first+static_cast<std::int64_t>(layer);
+        const auto h = static_cast<double>(y-level);
         if (current == Material::torch) {
-            const auto h = static_cast<double>(y-mesh.level);
             for (int axis = 0; axis < 2; ++axis) {
-                const auto a = transform_point(column.local, square_point(axis ? .5 : .25, axis ? .25 : .5));
-                const auto b = transform_point(column.local, square_point(axis ? .5 : .75, axis ? .75 : .5));
+                const auto a = square_point(axis ? .5 : .25, axis ? .25 : .5);
+                const auto b = square_point(axis ? .5 : .75, axis ? .75 : .5);
                 append_quad(mesh.solid, {{vertex(a, h, current, 0, 1, 1), vertex(b, h, current, 1, 1, 1),
                     vertex(b, h+.78, current, 1, 0, 1), vertex(a, h+.78, current, 0, 0, 1)}});
             }
-        } else if (current != Material::air) {
-            const bool water = current == Material::water;
-            auto& vertices = water ? mesh.water : mesh.solid;
-            const auto visible = [&](Material adjoining) {
-                return adjoining != current && !occludes(adjoining);
-            };
-            const auto h = static_cast<double>(y-mesh.level);
-            const float variation = 0.93F + 0.07F*static_cast<float>(
-                BlockHash{}({column.frame.center, y}) % 71)/70;
-            const float alpha = water ? 0.77F : 1.0F;
-            for (int face = 0; face < 4; ++face) {
-                if (visible(world.get(neighbors[face], y))) {
-                    surface(vertices, points, face, h, current, variation*0.78F, alpha);
-                }
-            }
-            if (visible(above)) surface(vertices, points, 4, h, current, variation, alpha);
-            if (!water && visible(below)) {
-                surface(vertices, points, 5, h, current, variation*0.56F, alpha);
-            }
+            continue;
         }
-        below = current;
-        current = above;
+        const bool water = current == Material::water;
+        auto& vertices = water ? mesh.water : mesh.solid;
+        const auto visible = [&](Material neighbor) { return neighbor != current && !occludes(neighbor); };
+        std::array<bool, 6> exposed{};
+        for (int side = 0; side < 4; ++side) exposed[side] = visible(adjoining[side][layer]);
+        exposed[4] = visible(column[layer+1]);
+        exposed[5] = !water && visible(column[layer-1]);
+        if (std::ranges::none_of(exposed, [](bool face) { return face; })) continue;
+
+        constexpr std::array shade{.78F, .78F, .78F, .78F, 1.0F, .56F};
+        const float variation = .93F + .07F*static_cast<float>(mix(key ^ mix(static_cast<std::uint64_t>(y))) % 71)/70;
+        const float alpha = water ? .77F : 1.0F;
+        for (int face = 0; face < 6; ++face) {
+            if (exposed[face]) surface(vertices, points, face, h, current, variation*shade[face], alpha);
+        }
     }
+    return mesh;
 }
 
 GLuint upload_texture(int width, int height, const void* pixels, bool linear) {
@@ -375,8 +383,10 @@ struct Renderer::Data {
     TTF_Font* large{};
     GLuint atlas{};
     GLuint program{};
-    Batch ready;
-    std::optional<Mesh> pending;
+    View view;
+    std::unordered_map<Block, Batch, BlockHash> meshes;
+    std::uint64_t frame_number{};
+    std::uint64_t mesh_revision{};
     std::unordered_map<std::string, Text> labels;
     std::deque<std::string> label_order;
     int width{}, height{};
@@ -385,7 +395,6 @@ struct Renderer::Data {
         try {
             atlas = load_atlas(assets);
             program = world_program();
-            glGenBuffers(1, &ready.buffer);
             small = open_font(15);
             large = open_font(25);
         } catch (...) {
@@ -400,50 +409,87 @@ struct Renderer::Data {
         for (const auto& [key, value] : labels) glDeleteTextures(1, &value.texture);
         if (small) TTF_CloseFont(small);
         if (large) TTF_CloseFont(large);
-        if (ready.buffer) glDeleteBuffers(1, &ready.buffer);
+        clear_meshes();
         if (atlas) glDeleteTextures(1, &atlas);
         if (program) glDeleteProgram(program);
     }
 
-    void submit(Mesh mesh) {
-        glBindBuffer(GL_ARRAY_BUFFER, ready.buffer);
-        ready.solids = static_cast<GLsizei>(mesh.solid.size());
-        ready.water = static_cast<GLsizei>(mesh.water.size());
-        mesh.solid.insert(mesh.solid.end(), mesh.water.begin(), mesh.water.end());
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mesh.solid.size()*sizeof(Vert)),
-            mesh.solid.data(), GL_STATIC_DRAW);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        std::vector<Vert>().swap(mesh.solid);
-        std::vector<Vert>().swap(mesh.water);
-        ready.mesh = std::move(mesh);
+    void clear_meshes() {
+        for (const auto& [key, mesh] : meshes) {
+            if (mesh.buffer) glDeleteBuffers(1, &mesh.buffer);
+        }
+        meshes.clear();
+    }
+
+    void invalidate(World& world) {
+        if (mesh_revision == world.revision()) return;
+        const auto& edited = world.last_edited_column();
+        if (world.revision() != mesh_revision+1 || !edited) {
+            clear_meshes();
+        } else {
+            for (auto it = meshes.begin(); it != meshes.end();) {
+                const auto& batch = it->second;
+                if (it->first.tile == *edited || std::ranges::find(batch.neighbors, *edited) != batch.neighbors.end()) {
+                    if (batch.buffer) glDeleteBuffers(1, &batch.buffer);
+                    it = meshes.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        mesh_revision = world.revision();
+        view.next_column = 0;
+    }
+
+    void upload(World& world, const NearbyTile& column) {
+        std::array<Frame, 4> neighbors{};
+        for (int side = 0; side < 4; ++side) neighbors[side] = column.frame.across(side);
+        auto geometry = build_column(world, column.frame, neighbors, view.level);
+        Batch mesh;
+        mesh.frame = column.frame;
+        mesh.touched = frame_number;
+        for (int side = 0; side < 4; ++side) mesh.neighbors[side] = std::move(neighbors[side].center);
+        mesh.solids = static_cast<GLsizei>(geometry.solid.size());
+        mesh.water = static_cast<GLsizei>(geometry.water.size());
+        if (mesh.solids || mesh.water) {
+            geometry.solid.insert(geometry.solid.end(), geometry.water.begin(), geometry.water.end());
+            glGenBuffers(1, &mesh.buffer);
+            glBindBuffer(GL_ARRAY_BUFFER, mesh.buffer);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(geometry.solid.size()*sizeof(Vert)),
+                geometry.solid.data(), GL_STATIC_DRAW);
+        }
+        if (meshes.size() >= mesh_cache_limit) {
+            const auto oldest = std::min_element(meshes.begin(), meshes.end(),
+                [](const auto& a, const auto& b) { return a.second.touched < b.second.touched; });
+            if (oldest->second.buffer) glDeleteBuffers(1, &oldest->second.buffer);
+            meshes.erase(oldest);
+        }
+        meshes.emplace(Block{column.frame.center, view.level}, std::move(mesh));
     }
 
     void stream(Game& game) {
-        const auto matches = [&](const Mesh& mesh, int allowed_steps) {
-            const auto* tile = find_tile(mesh, game.player.tile);
-            return tile && tile->steps <= allowed_steps && std::abs(game.player.feet.layer-mesh.level) <= 4
-                && mesh.revision == game.world.revision();
-        };
-        if (matches(ready.mesh, 1) && !pending) return;
-        if (!pending || !matches(*pending, 2)) {
-            pending = Mesh{};
-            pending->anchor = game.player.tile;
-            pending->level = game.player.feet.layer;
-            pending->revision = game.world.revision();
-            pending->columns = neighborhood(pending->anchor, view_tiles);
+        ++frame_number;
+        invalidate(game.world);
+        const auto* current = find_tile(view, game.player.tile);
+        const bool new_height = std::abs(game.player.feet.layer-view.level) > 10;
+        if (!current || current->steps > 1 || new_height) {
+            if (!current || new_height) {
+                view.level = slab_of(game.player.feet.layer)*slab_height+slab_height/2;
+            }
+            view.columns = neighborhood(game.player.tile, view_tiles);
+            view.next_column = 0;
         }
-        const auto* current = find_tile(ready.mesh, game.player.tile);
-        const auto budget = std::chrono::steady_clock::now()
-            + std::chrono::milliseconds(!current || current->steps > 3 ? 6 : 4);
-        do {
-            const auto& column = pending->columns[pending->next_column++];
-            build_column(game.world, *pending, column);
-        } while (pending->next_column < pending->columns.size()
-            && (ready.mesh.columns.empty() || std::chrono::steady_clock::now() < budget));
-        if (pending->next_column == pending->columns.size()) {
-            submit(std::move(*pending));
-            pending.reset();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+        int built = 0;
+        while (view.next_column < view.columns.size() && built < mesh_columns_per_frame) {
+            const auto& column = view.columns[view.next_column++];
+            if (meshes.contains({column.frame.center, view.level})) continue;
+            upload(game.world, column);
+            // Always give the player an immediate local floor. The rest of
+            // the horizon is optional work with both a time and count budget.
+            if (++built >= 7 && std::chrono::steady_clock::now() >= deadline) break;
         }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
     }
 
     void text(std::string_view label, int x, int y, bool big = false, bool centered = false) {
@@ -501,14 +547,10 @@ struct Renderer::Data {
 
     void world(Game& game, const std::optional<Hit>& hit) {
         stream(game);
-        const auto* tile = find_tile(ready.mesh, game.player.tile);
+        const auto* tile = find_tile(view, game.player.tile);
         if (!tile) return;
         const auto tile_to_anchor = compose(tile->local, orientation(game.player.tile, tile->frame));
         const auto observer = inverse(compose(tile_to_anchor, game.player.view));
-        std::array<float, 9> uniform{};
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) uniform[i+3*j] = static_cast<float>(observer[i][j]);
-        }
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
         glDisable(GL_BLEND);
@@ -523,27 +565,55 @@ struct Renderer::Data {
         glRotated(-game.player.pitch*180.0/std::numbers::pi, 1, 0, 0);
 
         glUseProgram(program);
-        glUniformMatrix3fv(glGetUniformLocation(program, "observer"), 1, GL_FALSE, uniform.data());
+        const auto observer_location = glGetUniformLocation(program, "observer");
         glUniform1f(glGetUniformLocation(program, "eye"), static_cast<float>(
-            game.player.feet.relative_to(ready.mesh.level)+eye_height));
+            game.player.feet.relative_to(view.level)+eye_height));
         glUniform1f(glGetUniformLocation(program, "edge"), static_cast<float>(edge_length));
         glUniform2f(glGetUniformLocation(program, "fog_range"), fog_near, fog_far);
         glUniform3fv(glGetUniformLocation(program, "fog_color"), 1, sky.data());
         glUniform1i(glGetUniformLocation(program, "atlas"), 0);
         glBindTexture(GL_TEXTURE_2D, atlas);
-        glBindBuffer(GL_ARRAY_BUFFER, ready.buffer);
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
-        glVertexPointer(4, GL_FLOAT, sizeof(Vert), nullptr);
-        glTexCoordPointer(2, GL_FLOAT, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, u)));
-        glColorPointer(4, GL_FLOAT, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, red)));
-        glDrawArrays(GL_TRIANGLES, 0, ready.solids);
-        if (ready.water) {
+
+        const auto draw_batch = [&](const Batch& batch, const Matrix& local, bool water) {
+            std::array<float, 9> uniform{};
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) uniform[i+3*j] = static_cast<float>(local[i][j]);
+            }
+            glUniformMatrix3fv(observer_location, 1, GL_FALSE, uniform.data());
+            glBindBuffer(GL_ARRAY_BUFFER, batch.buffer);
+            glVertexPointer(4, GL_FLOAT, sizeof(Vert), nullptr);
+            glTexCoordPointer(2, GL_FLOAT, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, u)));
+            glColorPointer(4, GL_FLOAT, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, red)));
+            glDrawArrays(GL_TRIANGLES, water ? batch.solids : 0, water ? batch.water : batch.solids);
+        };
+        struct WaterBatch {
+            const Batch* mesh;
+            Matrix local;
+        };
+        std::vector<WaterBatch> water_batches;
+        for (const auto& visible : view.columns) {
+            const auto found = meshes.find({visible.frame.center, view.level});
+            if (found == meshes.end()) continue;
+            auto& batch = found->second;
+            batch.touched = frame_number;
+            if (!batch.buffer) continue;
+            auto local = compose(observer, visible.local);
+            if (batch.frame != visible.frame) {
+                local = compose(local, orientation(batch.frame, visible.frame));
+            }
+            if (batch.solids) draw_batch(batch, local, false);
+            if (batch.water) water_batches.push_back({&batch, local});
+        }
+        if (!water_batches.empty()) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDepthMask(GL_FALSE);
-            glDrawArrays(GL_TRIANGLES, ready.solids, ready.water);
+            for (auto i = water_batches.rbegin(); i != water_batches.rend(); ++i) {
+                draw_batch(*i->mesh, i->local, true);
+            }
             glDepthMask(GL_TRUE);
             glDisable(GL_BLEND);
         }
@@ -555,10 +625,10 @@ struct Renderer::Data {
         glDisable(GL_TEXTURE_2D);
 
         if (hit && !game.inventory_open) {
-            if (const auto* selected = find_tile(ready.mesh, hit->tile)) {
+            if (const auto* selected = find_tile(view, hit->tile)) {
                 const bool water = hit->material == Material::water;
-                const double lower = static_cast<double>(hit->layer-ready.mesh.level)
-                    - game.player.feet.relative_to(ready.mesh.level)-eye_height;
+                const double lower = static_cast<double>(hit->layer-view.level)
+                    - game.player.feet.relative_to(view.level)-eye_height;
                 const double upper = lower+(water ? .84 : 1);
                 const auto model = compose(observer, selected->local);
                 constexpr std::array endpoints{std::array{0.0, 0.0}, std::array{1.0, 0.0},

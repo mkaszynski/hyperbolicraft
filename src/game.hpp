@@ -9,6 +9,8 @@ namespace hc {
 inline constexpr double eye_height = 1.62;
 inline constexpr double body_height = 1.75;
 inline constexpr double reach = 5.7;
+inline constexpr double gravity = 36.0;
+inline constexpr double jump_height = 1.5;
 
 struct Height {
     std::int64_t layer{};
@@ -58,6 +60,10 @@ public:
     Player player;
     Inventory inventory;
     bool inventory_open{};
+
+private:
+    std::optional<std::array<double, 2>> collision(const Player& candidate);
+    void move_horizontally(double right, double forward);
 };
 
 }  // namespace hc

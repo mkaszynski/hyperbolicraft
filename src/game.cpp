@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <numbers>
 #include <vector>
 
 namespace hc {
@@ -31,32 +30,60 @@ Player displaced(Player player, double x, double z) {
     return player;
 }
 
-// Distance to a convex square comes from its interior, a projected point on
-// a finite geodesic edge, or a vertex. Test those features in that order.
-bool touches_square(const Vec& point) {
-    if (outside_face(point) < 0) return true;
+double lorentz_dot(const Vec& a, const Vec& b) {
+    return -a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
+
+Vec side_normal(int side) {
+    const double scale = 1/std::sqrt(1-half_width*half_width);
+    Vec normal{half_width*scale, 0, 0};
+    normal[1+side/2] = (side%2 == 0 ? 1 : -1)*scale;
+    return normal;
+}
+
+Vec tangent_normal(const Vec& point, Vec normal) {
+    const double along = lorentz_dot(point, normal);
+    for (int i = 0; i < 3; ++i) normal[i] += along*point[i];
+    const double length = std::sqrt(lorentz_dot(normal, normal));
+    for (auto& coordinate : normal) coordinate /= length;
+    return normal;
+}
+
+// A circular footprint can touch the square's interior, a finite geodesic
+// edge, or a vertex. Return the outward tangent at the player's center.
+std::optional<Vec> square_contact(const Vec& point) {
     const double scale = 1/std::sqrt(1-half_width*half_width);
     const double threshold = std::sinh(player_radius*edge_length);
+    int nearest = 0;
     for (int side = 0; side < 4; ++side) {
-        const double distance = face_value(point, side)*scale;
-        if (distance >= threshold) return false;
+        if (face_value(point, side)*scale >= threshold) return std::nullopt;
+        if (face_value(point, side) > face_value(point, nearest)) nearest = side;
     }
+    if (outside_face(point) < 0) return tangent_normal(point, side_normal(nearest));
+
     for (int side = 0; side < 4; ++side) {
-        const double distance = face_value(point, side)*scale;
-        if (distance <= 0) continue;
+        const double separation = face_value(point, side)*scale;
+        if (separation <= 0) continue;
         Vec projected = point;
-        projected[0] -= distance*half_width*scale;
-        projected[1+side/2] -= distance*scale*(side%2 == 0 ? 1 : -1);
-        if (outside_face(projected) < 0) return true;
+        const auto normal = side_normal(side);
+        for (int i = 0; i < 3; ++i) projected[i] -= separation*normal[i];
+        if (outside_face(projected) < 0) return tangent_normal(point, normal);
     }
     static const std::array corners{square_point(0, 0), square_point(0, 1),
         square_point(1, 0), square_point(1, 1)};
-    const auto limit = std::cosh(player_radius*edge_length);
+    double minimum = std::cosh(player_radius*edge_length);
+    const Vec* closest = nullptr;
     for (const auto& corner : corners) {
-        const double negative_dot = point[0]*corner[0] - point[1]*corner[1] - point[2]*corner[2];
-        if (negative_dot < limit) return true;
+        const double distance = -lorentz_dot(point, corner);
+        if (distance < minimum) {
+            minimum = distance;
+            closest = &corner;
+        }
     }
-    return false;
+    if (!closest) return std::nullopt;
+
+    // An exact vertex is already handled as part of the square's interior.
+    return tangent_normal(point, {-(*closest)[0], -(*closest)[1], -(*closest)[2]});
 }
 
 }  // namespace
@@ -72,43 +99,10 @@ double Height::relative_to(std::int64_t origin) const {
 }
 
 Game::Game(std::uint64_t seed) : world(seed) {
-    int best_ground = std::numeric_limits<int>::min();
-    for (const auto& spot : neighborhood(Frame{}, 2)) {
-        const auto top = world.surface(spot.frame);
-        if (world.get(spot.frame, top+1) != Material::air || world.get(spot.frame, top+2) != Material::air) continue;
-        int quality = -spot.steps;
-        for (int face = 0; face < 4; ++face) {
-            const auto next = spot.frame.across(face);
-            const auto height_delta = std::abs(world.surface(next)-top);
-            if (height_delta <= 1) quality += 4;
-            else if (height_delta > 3) quality -= 3;
-        }
-        if (quality > best_ground) {
-            best_ground = quality;
-            player.tile = spot.frame;
-            player.feet = {top+1, 0};
-        }
-    }
-    if (best_ground == std::numeric_limits<int>::min()) {
-        auto top = std::max<std::int64_t>(world.surface(player.tile), 8);
-        while (solid(world.get(player.tile, top+1)) || solid(world.get(player.tile, top+2))) ++top;
-        player.feet = {top+1, 0};
-    }
-
-    player.pitch = -0.22;
-    double best_view = -1;
-    double heading = 0;
-    for (int direction = 0; direction < 8; ++direction) {
-        const double angle = 0.18 + direction*std::numbers::pi/4;
-        player.view = yaw(angle);
-        const auto hit = target();
-        const double score = hit ? hit->distance : 4.3;
-        if (score > best_view) {
-            best_view = score;
-            heading = angle;
-        }
-    }
-    player.view = yaw(heading);
+    player.feet = {ground_layer+1, 0};
+    player.view = yaw(0.28);
+    player.pitch = -0.19;
+    player.grounded = true;
 }
 
 void Game::look(double angle, double vertical) {
@@ -116,31 +110,77 @@ void Game::look(double angle, double vertical) {
     player.pitch = std::clamp(player.pitch + vertical, -1.54, 1.54);
 }
 
-bool Game::intersects(const Player& candidate) {
+std::optional<std::array<double, 2>> Game::collision(const Player& candidate) {
     struct Candidate {
         Frame frame;
-        Vec point;
+        Matrix local;
     };
-    std::vector<Candidate> footprint{{candidate.tile, column(candidate.view, 0)}};
+    std::vector<Candidate> footprint{{candidate.tile, candidate.view}};
     const auto bottom = candidate.feet.shifted(0.00001).layer;
     const auto top = candidate.feet.shifted(body_height-0.00001).layer;
+    const double threshold = std::sinh(player_radius*edge_length)*std::sqrt(1-half_width*half_width);
     for (std::size_t i = 0; i < footprint.size(); ++i) {
         const auto current = footprint[i];
-        if (!touches_square(current.point)) continue;
+        const auto point = column(current.local, 0);
+        const auto contact = square_contact(point);
+        if (!contact) continue;
         for (auto layer = bottom; layer <= top; ++layer) {
-            if (solid(world.get(current.frame, layer))) return true;
+            if (solid(world.get(current.frame, layer))) {
+                return std::array{lorentz_dot(*contact, column(current.local, 1)),
+                    lorentz_dot(*contact, column(current.local, 2))};
+            }
         }
 
-        const double threshold = std::sinh(player_radius*edge_length)*std::sqrt(1-half_width*half_width);
         for (int face = 0; face < 4; ++face) {
-            if (face_value(current.point, face) <= -threshold) continue;
+            if (face_value(point, face) <= -threshold) continue;
             auto neighbor = current.frame.across(face);
             if (std::ranges::none_of(footprint, [&](const auto& item) { return item.frame.center == neighbor.center; })) {
-                footprint.push_back({std::move(neighbor), transform_point(mirror(face), current.point)});
+                footprint.push_back({std::move(neighbor), compose(mirror(face), current.local)});
             }
         }
     }
-    return false;
+    return std::nullopt;
+}
+
+bool Game::intersects(const Player& candidate) {
+    return collision(candidate).has_value();
+}
+
+void Game::move_horizontally(double right, double forward) {
+    for (int contact_index = 0; contact_index < 3; ++contact_index) {
+        if (std::hypot(right, forward) < 1e-7) return;
+        auto candidate = displaced(player, right, forward);
+        auto contact = collision(candidate);
+        if (!contact) {
+            player = std::move(candidate);
+            return;
+        }
+
+        // Walk to the impact first. Parallel transport keeps the candidate's
+        // tangent axes aligned with the player's axes along this motion.
+        double clear = 0;
+        double blocked = 1;
+        auto accepted = player;
+        for (int step = 0; step < 8; ++step) {
+            const double fraction = (clear+blocked)*0.5;
+            candidate = displaced(player, right*fraction, forward*fraction);
+            if (const auto hit = collision(candidate)) {
+                blocked = fraction;
+                contact = hit;
+            } else {
+                clear = fraction;
+                accepted = std::move(candidate);
+            }
+        }
+        player = std::move(accepted);
+        right *= 1-clear;
+        forward *= 1-clear;
+        const auto [n_right, n_forward] = *contact;
+        const double into_wall = right*n_right + forward*n_forward;
+        if (into_wall >= 0) return;
+        right -= into_wall*n_right;
+        forward -= into_wall*n_forward;
+    }
 }
 
 void Game::tick(Move move, double seconds) {
@@ -149,24 +189,10 @@ void Game::tick(Move move, double seconds) {
     const double magnitude = std::max(1.0, std::hypot(move.right, move.forward));
     const double walk_speed = move.sprint ? 6.1 : 4.4;
     const double speed = (swimming ? 2.9 : walk_speed)*seconds/magnitude;
-    if (move.right != 0 || move.forward != 0) {
-        auto candidate = displaced(player, move.right*speed, move.forward*speed);
-        if (!intersects(candidate)) {
-            player = std::move(candidate);
-        } else {
-            if (move.right != 0) {
-                candidate = displaced(player, move.right*speed, 0);
-                if (!intersects(candidate)) player = std::move(candidate);
-            }
-            if (move.forward != 0) {
-                candidate = displaced(player, 0, move.forward*speed);
-                if (!intersects(candidate)) player = std::move(candidate);
-            }
-        }
-    }
+    move_horizontally(move.right*speed, move.forward*speed);
 
     if (move.jump && player.grounded && !swimming) {
-        player.vertical_speed = 7.1;
+        player.vertical_speed = std::sqrt(2*gravity*jump_height);
         player.grounded = false;
     }
     if (player.grounded && (!swimming || !move.jump)) {
@@ -176,14 +202,15 @@ void Game::tick(Move move, double seconds) {
         player.grounded = false;
     }
 
+    const double initial_speed = player.vertical_speed;
     if (swimming) {
         player.grounded = false;
         const double drift = move.jump ? 3.4 : -1.15;
         player.vertical_speed = std::lerp(player.vertical_speed, drift, std::min(1.0, 8.0*seconds));
     } else {
-        player.vertical_speed = std::max(-36.0, player.vertical_speed-24.0*seconds);
+        player.vertical_speed = std::max(-36.0, player.vertical_speed-gravity*seconds);
     }
-    const double shift = player.vertical_speed*seconds;
+    const double shift = 0.5*(initial_speed+player.vertical_speed)*seconds;
     auto candidate = player;
     candidate.feet = player.feet.shifted(shift);
     if (!intersects(candidate)) {
@@ -200,6 +227,10 @@ void Game::tick(Move move, double seconds) {
     }
     player.feet = player.feet.shifted(shift*near);
     player.grounded = shift < 0;
+    if (player.grounded) {
+        const auto boundary = player.feet.shifted(0.00003);
+        if (boundary.fraction < 0.00006) player.feet = {boundary.layer, 0};
+    }
     player.vertical_speed = 0;
 }
 
@@ -285,7 +316,7 @@ bool Game::use(const Hit& hit) {
             const auto bottom = player.feet.shifted(0.00001).layer;
             const auto top = player.feet.shifted(body_height-0.00001).layer;
             if (hit.adjacent_layer >= bottom && hit.adjacent_layer <= top
-                && touches_square(transform_point(inverse(nearby.local), column(player.view, 0)))) return false;
+                && square_contact(transform_point(inverse(nearby.local), column(player.view, 0)))) return false;
         }
     }
     world.set(hit.adjacent, hit.adjacent_layer, held.item);

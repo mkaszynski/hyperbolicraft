@@ -25,30 +25,21 @@ constexpr std::array<MaterialInfo, static_cast<std::size_t>(Material::count)> ma
     {"copper_tool", "Copper pickaxe"}, {"iron_tool", "Iron pickaxe"}
 }};
 
-constexpr std::int64_t sea_level = 8;
 constexpr std::size_t max_chunks = 768;
 
 std::uint64_t vertical_hash(std::uint64_t seed, std::int64_t y) {
     return mix(seed ^ mix(static_cast<std::uint64_t>(y)));
 }
 
-int signed_sample(std::uint64_t seed) {
-    return static_cast<int>((mix(seed) >> 48) & 0xffffU) - 32768;
-}
-
-double smooth(double t) {
-    return t*t*(3.0 - 2.0*t);
-}
-
-double vertical_noise(std::uint64_t seed, std::int64_t y, std::int64_t period) {
-    auto band = y / period;
-    auto remainder = y % period;
-    if (remainder < 0) {
-        --band;
-        remainder += period;
-    }
-    return std::lerp(signed_sample(vertical_hash(seed, band)),
-        signed_sample(vertical_hash(seed, band + 1)), smooth(static_cast<double>(remainder)/period)) / 32768.0;
+Material underground(std::uint64_t key, std::int64_t layer) {
+    if (layer == ground_layer) return Material::grass;
+    if (layer >= ground_layer-3) return Material::dirt;
+    const auto ore = vertical_hash(key ^ 0x78b91ULL, layer);
+    if (layer <= 7 && ore % 149 == 0) return Material::iron_ore;
+    if (ore % 89 == 0) return Material::copper_ore;
+    if (ore % 113 == 0) return Material::tin_ore;
+    if (ore % 47 == 0) return Material::coal_ore;
+    return Material::stone;
 }
 
 }  // namespace
@@ -124,146 +115,48 @@ Tile World::chunk_owner(const Frame& column) {
     return locate(column).landmark;
 }
 
-World::Column& World::profile(const Frame& column) {
-    if (auto found = profiles_.find(column.center); found != profiles_.end()) return found->second;
-    if (profiles_.size() >= 4096) profiles_.clear();
+int World::tree_height(const Tile& column) const {
+    // Leave the spawn tile and its immediate neighbors open.
+    if (column[0] == Quad{1, 0} || column[0] == Quad{0, 1}) return 0;
+    const auto hash = mix(TileHash{}(column) ^ seed_ ^ 0x193cbaa7ULL);
+    return hash % 12 == 0 ? 3 + static_cast<int>((hash >> 32) % 3) : 0;
+}
 
-    static const auto kernel = neighborhood(Frame{}, 4);
-    std::int64_t moisture_sum = 0;
-    std::int64_t temperature_sum = 0;
-    int total_weight = 0;
-    double hill = 0;
-    double valley = 0;
-    for (const auto& offset : kernel) {
-        const Tile tile = column.transform(offset.frame.center);
-        const auto key = TileHash{}(tile) ^ seed_;
-        const auto relief = mix(key ^ 0xbb416417ULL);
-        // The maximum of compact cones has a bounded slope across every
-        // horizontal face, even when another hill becomes the highest.
-        if (relief % 37 == 0) {
-            hill = std::max(hill, 5.0 + (relief >> 32)%13*.25 - 2.0*offset.steps);
+World::Slab World::generate_slab(const Frame& column, std::int64_t band) const {
+    Slab result{};
+    const auto first = band * slab_height;
+    const auto last = first + slab_height - 1;
+    if (first > ground_layer + max_tree_height + 1) return result;
+
+    const auto key = TileHash{}(column.center) ^ seed_;
+    if (first <= ground_layer) {
+        const auto bottom_count = last <= ground_layer ? slab_height : ground_layer - first + 1;
+        for (std::int64_t i = 0; i < bottom_count; ++i) result[i] = underground(key, first+i);
+    }
+    if (last <= ground_layer) return result;
+
+    // Crown generation reads exact neighbor addresses, so it can span a chunk edge.
+    const auto put = [&](std::int64_t layer, Material material, bool overwrite) {
+        if (layer < first || layer > last) return;
+        auto& current = result[static_cast<std::size_t>(layer-first)];
+        if (overwrite || current == Material::air) current = material;
+    };
+    const auto trunk = tree_height(column.center);
+    const auto species = mix(key ^ 0x632c07ULL) % 7;
+    const auto log = species == 0 ? Material::pine_wood : (species == 1 ? Material::jungle_wood : Material::wood);
+    for (int y = 1; y <= trunk; ++y) put(ground_layer+y, log, true);
+    if (trunk) put(ground_layer+trunk+1, Material::leaves, true);
+    for (int side = 0; side < 4; ++side) {
+        const auto neighbor = tree_height(column.across(side).center);
+        if (neighbor) {
+            put(ground_layer+std::max(3, neighbor-1), Material::leaves, false);
+            put(ground_layer+neighbor, Material::leaves, false);
         }
-        if (relief % 41 == 0) {
-            valley = std::max(valley, 3.0 + (relief >> 32)%17*.25 - 1.75*offset.steps);
-        }
-        constexpr std::array weights{11, 9, 4, 2, 0};
-        const int weight = weights[offset.steps];
-        temperature_sum += weight * signed_sample(key ^ 0xf21aca32ULL);
-        moisture_sum += weight * signed_sample(key ^ 0xcf41a614ULL);
-        total_weight += weight;
     }
-    const auto hash = TileHash{}(column.center) ^ seed_;
-    const double denominator = total_weight * 32768.0;
-    Column data;
-    data.elevation = 11.0 + hill - .88*valley + 0.35*signed_sample(hash ^ 0x41deULL)/32768.0;
-    data.temperature = temperature_sum/denominator;
-    data.moisture = moisture_sum/denominator;
-    data.noise_key = hash;
-    for (int face = 0; face < 4; ++face) {
-        data.neighbor_keys[face] = TileHash{}(column.across(face).center) ^ seed_;
-    }
-    // Keep summation order stable across rotated and reflected paths to the same tile.
-    std::ranges::sort(data.neighbor_keys);
-    return profiles_.emplace(column.center, data).first->second;
+    return result;
 }
 
-double World::density(const Column& column, std::int64_t layer) const {
-    double coherent = 2.0*vertical_noise(column.noise_key, layer, 9);
-    double cave_field = 3.0*vertical_noise(column.noise_key ^ 0x45c972ULL, layer, 5);
-    double cave_gate = 2.0*vertical_noise(column.noise_key ^ 0xe732acULL, layer, 19);
-    for (const auto key : column.neighbor_keys) {
-        coherent += vertical_noise(key, layer, 9);
-        cave_field += vertical_noise(key ^ 0x45c972ULL, layer, 5);
-        cave_gate += vertical_noise(key ^ 0xe732acULL, layer, 19);
-    }
-    const double ground = column.elevation - static_cast<double>(layer) + 0.55*coherent
-        + 0.45*vertical_noise(column.noise_key ^ 0x632c07ULL, layer, 4);
-    const double cover = column.elevation - static_cast<double>(layer);
-    if (cover > 2.0 && cave_gate > -0.35) {
-        const double cave = (std::abs(cave_field) - 0.56)*4.5;
-        return std::min(ground, std::max(cave, 3.0 - cover));
-    }
-    return ground;
-}
-
-double World::density(const Frame& column, std::int64_t layer) {
-    return density(profile(column), layer);
-}
-
-std::int64_t World::surface(const Frame& column) {
-    auto& info = profile(column);
-    if (!info.found_surface) {
-        const auto guide = static_cast<std::int64_t>(std::floor(info.elevation));
-        auto layer = guide + 13;
-        while (layer > guide - 28 && density(info, layer) <= 0) --layer;
-        info.surface = layer;
-        info.found_surface = true;
-    }
-    return info.surface;
-}
-
-Material World::base(const Frame& column, std::int64_t layer) {
-    const auto& info = profile(column);
-    if (layer > 64) return Material::air;
-    const double value = density(info, layer);
-    if (value <= 0) {
-        return layer <= sea_level && layer > info.elevation - 4.5 ? Material::water : Material::air;
-    }
-    if (layer > -64 && density(info, layer + 1) <= 0) {
-        if (layer <= sea_level || (layer <= sea_level + 3 && info.moisture < -0.08)) return Material::sand;
-        if (layer >= 17 && info.temperature < -0.15) return Material::snow;
-        if (layer > info.elevation - 6.0) return Material::grass;
-    }
-    if (layer > -64 && (density(info, layer + 1) <= 0 || density(info, layer + 2) <= 0)
-        && layer > info.elevation - 7.0) return Material::dirt;
-
-    const auto ore = vertical_hash(info.noise_key ^ 0x78b91ULL, layer);
-    if (layer <= 7 && ore % 149 == 0) return Material::iron_ore;
-    if (layer <= 13 && ore % 89 == 0) return Material::copper_ore;
-    if (layer <= 15 && ore % 113 == 0) return Material::tin_ore;
-    if (ore % 47 == 0) return Material::coal_ore;
-    return Material::stone;
-}
-
-bool World::has_tree(const Frame& column, std::int64_t top) {
-    const auto& info = profile(column);
-    return top > sea_level + 1 && base(column, top) == Material::grass
-        && mix(info.noise_key ^ 0x193cbaa7ULL) % 31 < (info.moisture > 0 ? 4U : 2U);
-}
-
-int World::tree_height(const Frame& column) const {
-    return 3 + static_cast<int>(mix(TileHash{}(column.center) ^ seed_ ^ 0xbca1ULL) % 3);
-}
-
-Material World::decorate(const Frame& column, std::int64_t layer) {
-    if (layer <= sea_level + 1 || layer > 58) return Material::air;
-    const auto top = surface(column);
-    if (layer > top && layer <= top + 6 && has_tree(column, top)) {
-        const auto height = tree_height(column);
-        if (layer <= top + height) {
-            const double temperature = profile(column).temperature;
-            return temperature < -0.07 ? Material::pine_wood
-                : (temperature > 0.095 ? Material::jungle_wood : Material::wood);
-        }
-        if (layer == top + height + 1) return Material::leaves;
-    }
-    for (int face = 0; face < 4; ++face) {
-        const auto neighbor = column.across(face);
-        const auto origin_top = surface(neighbor);
-        const auto height = tree_height(neighbor);
-        if (layer >= origin_top + height - 1 && layer <= origin_top + height
-            && has_tree(neighbor, origin_top)) return Material::leaves;
-    }
-    return Material::air;
-}
-
-Material World::get(const Frame& column, std::int64_t layer) {
-    if (const auto edit = edits_.find({column.center, layer}); edit != edits_.end()) return edit->second;
-    return generated(column, layer);
-}
-
-Material World::generated(const Frame& column, std::int64_t layer) {
-    const auto band = slab_of(layer);
+const World::Slab& World::slab(const Frame& column, std::int64_t band) {
     const Block chunk_key{locate(column).landmark, band};
     auto chunk = chunks_.find(chunk_key);
     if (chunk == chunks_.end()) {
@@ -277,16 +170,44 @@ Material World::generated(const Frame& column, std::int64_t layer) {
     chunk->second.touched = ++clock_;
     auto entry = chunk->second.columns.find(column.center);
     if (entry == chunk->second.columns.end()) {
-        Slab slab{};
-        for (std::int64_t i = 0; i < slab_height; ++i) {
-            const auto at = band*slab_height + i;
-            auto material = base(column, at);
-            if (material == Material::air) material = decorate(column, at);
-            slab[static_cast<std::size_t>(i)] = material;
-        }
-        entry = chunk->second.columns.emplace(column.center, slab).first;
+        entry = chunk->second.columns.emplace(column.center, generate_slab(column, band)).first;
     }
-    return entry->second[static_cast<std::size_t>(layer - band*slab_height)];
+    return entry->second;
+}
+
+Material World::generated(const Frame& column, std::int64_t layer) {
+    if (layer > ground_layer + max_tree_height + 1) return Material::air;
+    const auto band = slab_of(layer);
+    return slab(column, band)[static_cast<std::size_t>(layer-band*slab_height)];
+}
+
+Material World::get(const Frame& column, std::int64_t layer) {
+    if (!edits_.empty()) {
+        if (const auto edit = edits_.find({column.center, layer}); edit != edits_.end()) return edit->second;
+    }
+    return generated(column, layer);
+}
+
+void World::read_column(const Frame& column, std::int64_t first, std::span<Material> output) {
+    const auto count = static_cast<std::int64_t>(output.size());
+    const auto last_generated = ground_layer + max_tree_height + 1;
+    std::int64_t offset = 0;
+    while (offset < count && first+offset <= last_generated) {
+        const auto layer = first+offset;
+        const auto band = slab_of(layer);
+        const auto local = layer-band*slab_height;
+        const auto length = std::min(slab_height-local, count-offset);
+        const auto& materials = slab(column, band);
+        std::copy_n(materials.begin()+local, length, output.begin()+offset);
+        offset += length;
+    }
+    std::fill(output.begin()+offset, output.end(), Material::air);
+    if (edits_.empty()) return;
+    Block block{column.center, first};
+    for (auto& material : output) {
+        if (const auto edit = edits_.find(block); edit != edits_.end()) material = edit->second;
+        ++block.layer;
+    }
 }
 
 void World::set(const Frame& column, std::int64_t layer, Material material) {
@@ -294,11 +215,13 @@ void World::set(const Frame& column, std::int64_t layer, Material material) {
     const Block block{column.center, layer};
     if (material == generated(column, layer)) edits_.erase(block);
     else edits_.insert_or_assign(block, material);
+    last_edited_column_ = column.center;
     ++revision_;
 }
 
 void World::restore(Edits edits) {
     edits_ = std::move(edits);
+    last_edited_column_.reset();
     ++revision_;
 }
 

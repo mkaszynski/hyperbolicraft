@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 
@@ -36,6 +38,8 @@ struct BlockHash {
 
 using Edits = std::unordered_map<Block, Material, BlockHash>;
 inline constexpr std::int64_t slab_height = 16;
+inline constexpr std::int64_t ground_layer = 11;
+inline constexpr int max_tree_height = 5;
 inline constexpr int chunk_tree_levels = 3;
 
 std::int64_t slab_of(std::int64_t layer);
@@ -44,26 +48,17 @@ class World {
 public:
     explicit World(std::uint64_t seed);
     Material get(const Frame& column, std::int64_t layer);
+    void read_column(const Frame& column, std::int64_t first, std::span<Material> output);
     void set(const Frame& column, std::int64_t layer, Material material);
     Tile chunk_owner(const Frame& column);
-    double density(const Frame& column, std::int64_t layer);
-    std::int64_t surface(const Frame& column);
     std::uint64_t seed() const { return seed_; }
     std::uint64_t revision() const { return revision_; }
     std::size_t resident_chunks() const { return chunks_.size(); }
     const Edits& edits() const { return edits_; }
+    const std::optional<Tile>& last_edited_column() const { return last_edited_column_; }
     void restore(Edits edits);
 
 private:
-    struct Column {
-        double elevation{};
-        double moisture{};
-        double temperature{};
-        std::uint64_t noise_key{};
-        std::array<std::uint64_t, 4> neighbor_keys{};
-        std::int64_t surface{};
-        bool found_surface{};
-    };
     struct Ownership {
         Tile landmark;
         std::uint64_t depth{};
@@ -74,21 +69,18 @@ private:
         std::uint64_t touched{};
     };
 
-    Column& profile(const Frame& column);
-    double density(const Column& column, std::int64_t layer) const;
-    Material base(const Frame& column, std::int64_t layer);
     Material generated(const Frame& column, std::int64_t layer);
-    Material decorate(const Frame& column, std::int64_t layer);
-    bool has_tree(const Frame& column, std::int64_t top);
-    int tree_height(const Frame& column) const;
+    const Slab& slab(const Frame& column, std::int64_t band);
+    Slab generate_slab(const Frame& column, std::int64_t band) const;
+    int tree_height(const Tile& column) const;
     const Ownership& locate(const Frame& column);
 
     std::uint64_t seed_;
     std::uint64_t clock_{};
     std::uint64_t revision_{};
     Edits edits_;
+    std::optional<Tile> last_edited_column_;
     std::unordered_map<Tile, Ownership, TileHash> owners_;
-    std::unordered_map<Tile, Column, TileHash> profiles_;
     std::unordered_map<Block, Chunk, BlockHash> chunks_;
 };
 

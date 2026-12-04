@@ -17,7 +17,7 @@ namespace hc {
 namespace {
 
 constexpr std::string_view signature = "HYPERBOLICRAFT";
-constexpr unsigned save_version = 1;
+constexpr unsigned save_version = 2;
 constexpr std::uintmax_t max_bytes = 128U*1024U*1024U;
 constexpr std::size_t max_edits = 1000000;
 constexpr std::int64_t height_limit = std::int64_t{1} << 60;
@@ -81,6 +81,25 @@ bool valid_pose(const Player& player) {
         {player.view[0][0], player.view[1][0], player.view[2][0]}) < 0;
 }
 
+void clear_legacy_spawn(Game& game) {
+    auto& player = game.player;
+    if (player.feet.layer > ground_layer+max_tree_height+1 || !game.intersects(player)) return;
+    player.feet = {std::max(player.feet.layer, ground_layer+1), 0};
+    for (int attempt = 0; attempt < 32 && game.intersects(player); ++attempt) ++player.feet.layer;
+    if (game.intersects(player)) {
+        const auto nearby = neighborhood(player.tile, 2);
+        for (const auto& [block, material] : game.world.edits()) {
+            if (solid(material) && std::ranges::any_of(nearby, [&](const auto& tile) {
+                return tile.frame.center == block.tile;
+            })) {
+                player.feet.layer = std::max(player.feet.layer, block.layer+1);
+            }
+        }
+    }
+    player.vertical_speed = 0;
+    player.grounded = false;
+}
+
 }  // namespace
 
 WorldLock::WorldLock(const std::filesystem::path& path) {
@@ -107,7 +126,8 @@ Game load_game(const std::filesystem::path& path, std::uint64_t seed) {
     input.imbue(std::locale::classic());
     std::string magic;
     unsigned version{};
-    require(static_cast<bool>(input >> magic >> version >> seed) && magic == signature && version == save_version);
+    require(static_cast<bool>(input >> magic >> version >> seed) && magic == signature
+        && (version == 1 || version == save_version));
     Game game(seed);
     auto& player = game.player;
     read_tile(input, player.tile.center);
@@ -153,6 +173,7 @@ Game load_game(const std::filesystem::path& path, std::uint64_t seed) {
     input >> std::ws;
     require(input.peek() == std::char_traits<char>::eof());
     game.world.restore(std::move(edits));
+    if (version == 1) clear_legacy_spawn(game);
     return game;
 }
 

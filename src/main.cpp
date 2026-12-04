@@ -233,7 +233,14 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     Game game(config.seed);
     Controls controls;
     controls.view.show_help = true;
-    renderer.draw(game, game.target(), controls.view);
+    const auto original_pitch = game.player.pitch;
+    game.player.pitch = -1.54;
+    const auto first_frame = Clock::now();
+    renderer.draw(game, std::nullopt, controls.view);
+    if (renderer.center_has_sky()) throw std::runtime_error("The ground did not render on the first frame");
+    std::cout << "First local floor: " << Seconds(Clock::now()-first_frame).count() << " s.\n";
+    game.player.pitch = original_pitch;
+    for (int frame = 0; frame < 20; ++frame) renderer.draw(game, game.target(), controls.view);
     renderer.screenshot(config.smoke/"terrain.png");
     SDL_GL_SwapWindow(window);
 

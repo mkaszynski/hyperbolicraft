@@ -1,6 +1,6 @@
 # Hyperbolicraft
 
-A native C++20 block game set in a hyperbolic horizontal plane with ordinary vertical layers. Each horizontal corner joins five square blocks on every level. Explore seeded terrain, mine materials, craft tools, and build on any level.
+A native C++20 block game set in a hyperbolic horizontal plane with ordinary vertical layers. Each horizontal corner joins five square blocks on every level. Explore a seeded forest, mine materials, craft tools, and build on any level.
 
 ## Build and play
 
@@ -43,15 +43,17 @@ The world is the product of the regular `{4,5}` square tiling and ordinary verti
 
 Each tile chooses a parent among its four neighbors using exact distance ordering toward the origin and an address-based tie-break. A new chunk landmark occurs every three parent levels. Its columns are at most two parent edges from it. Pairing a landmark with a signed 16-layer slab gives one connected, bounded-size chunk. Generated columns fill on demand, the chunk cache uses least-recently-used eviction, and saves keep sparse edits independently of that cache. The vertical axis uses signed 64-bit layers with a separate fractional offset for continuous movement.
 
-The camera uses a short, fogged neighborhood of six horizontal face crossings. Under the display mapping, a small lateral span at range \(r\) shrinks approximately as \(1/\sinh r\). Vertical spans receive the same distance-dependent shrinkage in the center of the view. The simulation still uses ordinary vertical heights and gravity. Picking inverts the same display mapping and crosses exact tile faces and vertical layers in order.
+The camera uses a short, fogged neighborhood of five horizontal face crossings. Meshes appear from the nearest columns outward and are cached across changes in the viewing frame. Edits invalidate the changed column and its face neighbors. Under the display mapping, a small lateral span at range \(r\) shrinks approximately as \(1/\sinh r\). Vertical spans receive the same distance-dependent shrinkage in the center of the view. Picking inverts that mapping and crosses exact tile faces and vertical layers in order.
+
+Horizontal wall contacts remove the component of movement that enters the block, so the player can slide along a wall even while moving diagonally toward it. Vertical movement uses Hypercraft's gravity of 36 blocks per second squared and a 1.5-block jump.
 
 For background on numerical precision and discrete world addressing, see [Generating Tree Structures for Hyperbolic Tessellations](https://arxiv.org/abs/2111.12040) and [Hyperbolic Geometry on a Hyperboloid](https://dl.tufts.edu/concern/pdfs/bk128p14r).
 
 ## Terrain
 
-Hypercraft Normal is the design reference for grass and soil over stone, relief, water, caves, ore, and trees. Hyperbolicraft places seeded hill and valley centers in the actual tile graph. Their contribution decreases by a fixed amount across each face, producing slopes that remain walkable across chunk boundaries. A weighted three-step stencil sets moisture and temperature. Vertical value noise mixed with shared neighbor samples gives a three-dimensional density field. That field permits both solid and air at multiple heights within a column. Terrain features depend on exact addresses and the seed, so requesting the same chunk through a different route or on a different visit produces the same blocks. Tree crowns sample adjacent columns across chunk boundaries.
+The ground surface has a constant height. Grass covers dirt and continuous stone with ore deposits. Seeded oak, pine, and jungle trees grow above the surface, with crowns that cross chunk boundaries. Generated underground is solid and players can still dig tunnels.
 
-See [Hypermine's terrain design](https://github.com/Ralith/hypermine/blob/master/docs/world_generation.md) for another treatment of noise on a curved tiling. Block and pickaxe art was reused from the [Proj4D repository](https://github.com/mkaszynski/proj4d) and its pinned Hypercraft asset snapshot. The [asset license](assets/LICENSE) accompanies them.
+Earlier saves use the flat base terrain when opened. Existing block edits and inventory carry over. If the saved player position is now obstructed near or below the ground, the game moves the player upward in the same column. Block and pickaxe art comes from the [Proj4D repository](https://github.com/mkaszynski/proj4d) and its pinned Hypercraft asset snapshot. The [asset license](assets/LICENSE) accompanies them.
 
 ## Native smoke test
 
