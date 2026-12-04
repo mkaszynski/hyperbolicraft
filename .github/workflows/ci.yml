@@ -9,6 +9,16 @@ permissions:
   contents: read
 
 jobs:
+  nixos-package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Build and exercise the installed command
+        run: |
+          nix build --print-build-logs
+          ./result/bin/hyperbolicraft --help
+
   build:
     runs-on: ubuntu-24.04
     strategy:
@@ -19,7 +29,7 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev libgmp-dev libgl-dev libpng-dev fonts-dejavu-core xvfb xauth
+          sudo apt-get install -y libsdl2-dev libsdl2-ttf-dev libfontconfig1-dev libgmp-dev libgl-dev libpng-dev fonts-dejavu-core xvfb xauth
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config }}
       - name: Build

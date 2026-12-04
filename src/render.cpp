@@ -3,6 +3,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include <SDL_opengl.h>
 #include <SDL_ttf.h>
+#include <fontconfig/fontconfig.h>
 #include <png.h>
 
 #include <algorithm>
@@ -341,14 +342,24 @@ void fill(Rect rect, float r, float g, float b, float a = 1) {
 }
 
 TTF_Font* open_font(int size) {
-    const auto* font = std::getenv("HYPERBOLICRAFT_FONT");
-    for (const auto* path : {font, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf", "/run/current-system/sw/share/fonts/truetype/DejaVuSans.ttf"}) {
-        if (path) {
-            if (auto* result = TTF_OpenFont(path, size)) return result;
+    if (const auto* path = std::getenv("HYPERBOLICRAFT_FONT"); path && *path) {
+        if (auto* font = TTF_OpenFont(path, size)) return font;
+        throw std::runtime_error("Cannot open HYPERBOLICRAFT_FONT: " + std::string(TTF_GetError()));
+    }
+    using Pattern = std::unique_ptr<FcPattern, decltype(&FcPatternDestroy)>;
+    const Pattern requested(FcNameParse(reinterpret_cast<const FcChar8*>("DejaVu Sans")), FcPatternDestroy);
+    if (requested && FcConfigSubstitute(nullptr, requested.get(), FcMatchPattern)) {
+        FcDefaultSubstitute(requested.get());
+        FcResult result{};
+        const Pattern matched(FcFontMatch(nullptr, requested.get(), &result), FcPatternDestroy);
+        FcChar8* file{};
+        int index{};
+        if (matched && FcPatternGetString(matched.get(), FC_FILE, 0, &file) == FcResultMatch) {
+            FcPatternGetInteger(matched.get(), FC_INDEX, 0, &index);
+            if (auto* font = TTF_OpenFontIndex(reinterpret_cast<const char*>(file), size, index)) return font;
         }
     }
-    throw std::runtime_error("DejaVu Sans is required. Set HYPERBOLICRAFT_FONT to the font file.");
+    throw std::runtime_error("No usable desktop font was found. Install DejaVu Sans or set HYPERBOLICRAFT_FONT.");
 }
 
 }  // namespace

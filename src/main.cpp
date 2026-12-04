@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -18,9 +19,21 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Seconds = std::chrono::duration<double>;
 
+std::filesystem::path default_world() {
+    const std::filesystem::path legacy = "worlds/main.hcraft";
+    if (std::filesystem::exists(legacy)) return legacy;
+    if (const auto* data = std::getenv("XDG_DATA_HOME"); data && std::filesystem::path(data).is_absolute()) {
+        return std::filesystem::path(data)/"hyperbolicraft"/legacy;
+    }
+    if (const auto* home = std::getenv("HOME"); home && *home) {
+        return std::filesystem::path(home)/".local/share/hyperbolicraft"/legacy;
+    }
+    return legacy;
+}
+
 struct Options {
     std::uint64_t seed{539589};
-    std::filesystem::path save{"worlds/main.hcraft"};
+    std::filesystem::path save{default_world()};
     std::filesystem::path smoke;
 };
 

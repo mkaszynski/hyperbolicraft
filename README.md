@@ -4,7 +4,14 @@ A native C++20 block game set in a hyperbolic horizontal plane with ordinary ver
 
 ## Build and play
 
-On Debian or Ubuntu, install CMake, a C++20 compiler, pkg-config, SDL2, SDL2_ttf, GMP, OpenGL development headers, libpng, and DejaVu Sans. The packages used in CI are listed in the [workflow](.github/workflows/ci.yml). On NixOS, enter `nix-shell` from the repository.
+On NixOS, install the game and its desktop launcher from this checkout.
+
+```sh
+nix profile add .
+hyperbolicraft
+```
+
+The Nix package supplies its font and runtime libraries. For a source build on NixOS, enter `nix-shell` from the repository. On Debian or Ubuntu, install CMake, a C++20 compiler, pkg-config, SDL2, SDL2_ttf, GMP, OpenGL development headers, libpng, Fontconfig, and DejaVu Sans. The [CI workflow](.github/workflows/ci.yml) lists the package names.
 
 ```sh
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
@@ -13,7 +20,7 @@ ctest --test-dir build-release --output-on-failure
 ./build-release/hyperbolicraft
 ```
 
-The game autosaves every 20 seconds and saves on exit. The default world is `worlds/main.hcraft`. Start another seeded world with `./build-release/hyperbolicraft --seed 42 --world worlds/42.hcraft`. An existing save keeps its original seed.
+The game autosaves every 20 seconds and saves on exit. New worlds default to `hyperbolicraft/worlds/main.hcraft` in your XDG data directory, usually `~/.local/share`. If the working directory contains an older `worlds/main.hcraft`, the game opens that world. Use `--seed 42 --world worlds/42.hcraft` to start another world. An existing save keeps its original seed.
 
 | Control | Action |
 | --- | --- |
