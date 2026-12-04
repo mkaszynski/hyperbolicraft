@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.24)
+project(Hyperbolicraft VERSION 0.1.0 LANGUAGES CXX)
+
+include(CTest)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SDL REQUIRED IMPORTED_TARGET sdl2 SDL2_ttf)
+pkg_check_modules(GMP REQUIRED IMPORTED_TARGET gmpxx)
+pkg_check_modules(GL REQUIRED IMPORTED_TARGET gl)
+find_package(PNG REQUIRED)
+
+add_library(hyperbolicraft_core src/topology.cpp src/world.cpp src/inventory.cpp src/game.cpp src/save.cpp)
+target_compile_features(hyperbolicraft_core PUBLIC cxx_std_20)
+target_include_directories(hyperbolicraft_core PUBLIC src)
+target_link_libraries(hyperbolicraft_core PUBLIC PkgConfig::GMP)
+
+add_executable(hyperbolicraft src/main.cpp src/render.cpp)
+target_link_libraries(hyperbolicraft PRIVATE hyperbolicraft_core PkgConfig::SDL PkgConfig::GL PNG::PNG)
+target_compile_definitions(hyperbolicraft PRIVATE SDL_MAIN_HANDLED)
+file(COPY assets DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+install(TARGETS hyperbolicraft RUNTIME DESTINATION bin)
+install(DIRECTORY assets/ DESTINATION share/hyperbolicraft)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    foreach(target hyperbolicraft_core hyperbolicraft)
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wshadow)
+    endforeach()
+endif()
+
+if(BUILD_TESTING)
+    add_executable(hyperbolicraft_tests tests/core.cpp)
+    target_link_libraries(hyperbolicraft_tests PRIVATE hyperbolicraft_core)
+    add_test(NAME core COMMAND hyperbolicraft_tests)
+endif()

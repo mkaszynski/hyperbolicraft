@@ -1,0 +1,44 @@
+#pragma once
+
+#include "game.hpp"
+
+#include <SDL.h>
+#include <filesystem>
+#include <memory>
+
+namespace hc {
+
+struct InputView {
+    int mouse_x{};
+    int mouse_y{};
+    double mining{};
+    double fps{};
+    bool paused{};
+    bool show_help{};
+    bool diagnostics{};
+};
+
+enum class SlotKind { none, storage, crafting, output };
+struct SlotHit {
+    SlotKind kind{SlotKind::none};
+    int index{};
+};
+
+class Renderer {
+public:
+    Renderer(SDL_Window* window, const std::filesystem::path& assets);
+    ~Renderer();
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
+    void draw(Game& game, const std::optional<Hit>& target, const InputView& input);
+    SlotHit slot_at(const Inventory& inventory, int x, int y) const;
+    void screenshot(const std::filesystem::path& path) const;
+    bool center_has_sky() const;
+
+private:
+    struct Data;
+    std::unique_ptr<Data> data_;
+};
+
+}  // namespace hc

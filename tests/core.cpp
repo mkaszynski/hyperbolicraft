@@ -1,0 +1,230 @@
+#include "save.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <numbers>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace {
+
+using namespace hc;
+
+void check(bool condition, const char* name) {
+    if (!condition) throw std::runtime_error(name);
+}
+
+Frame around_corner(Frame tile) {
+    for (int i = 0; i < 5; ++i) tile = tile.across(i%2 == 0 ? 0 : 2);
+    return tile;
+}
+
+Frame straight(int count) {
+    Frame result;
+    for (int i = 0; i < count; ++i) result = result.across(i%2);
+    return result;
+}
+
+void topology() {
+    const Frame root;
+    const auto corner = square_point(1, 1);
+    std::unordered_set<Tile, TileHash> incident{root.center};
+    auto tile = root;
+    auto basis = identity;
+    for (int i = 0; i < 5; ++i) {
+        const int direction = i%2 == 0 ? 0 : 2;
+        tile = tile.across(direction);
+        basis = compose(basis, mirror(direction));
+        const auto shared = transform_point(basis, corner);
+        check(std::abs(shared[0]-corner[0]) < 1e-10, "All five squares share the same geometric vertex");
+        check(valid_frame(tile), "Reflection preserves the exact product-plane frame");
+        const bool inserted = incident.insert(tile.center).second;
+        check(inserted == (i < 4), "Exactly five unique squares meet at a corner");
+    }
+    check(tile.center == root.center, "Five face crossings close the loop");
+    check(tile != root, "Exact identity is independent of route orientation");
+    for (int face = 0; face < 4; ++face) check(root.across(face).across(face) == root,
+        "Every face has a reciprocal neighbor");
+
+    const auto far = straight(500);
+    check(valid_frame(far) && far.center != root.center, "Far tile identity remains exact");
+    check(mpz_sizeinbase(far.center[0].a.get_mpz_t(), 2) > 400, "Far addresses exceed machine precision");
+    check(around_corner(far).center == far.center, "Five-tile loop closes after a long journey");
+    check(parent(far).center == parent(around_corner(far)).center, "Parent is independent of approach");
+    const auto map = neighborhood(root, 5);
+    const auto unique = std::ranges::count_if(map, [&](const auto& n) { return n.frame.center == root.center; });
+    check(unique == 1 && map.size() > 70 && map.size() < 300, "Local streaming graph is deduplicated");
+}
+
+void world() {
+    const Frame origin;
+    const Frame alternate = around_corner(origin.across(1));
+    const Frame direct = origin.across(1);
+    World first(539589);
+    World second(539589);
+    check(slab_of(-17) == -2 && slab_of(-16) == -1 && slab_of(-1) == -1 && slab_of(16) == 1,
+        "Signed layers use floor-divided slab ownership");
+    for (auto y = -30; y < 34; ++y) {
+        check(first.get(direct, y) == second.get(alternate, y),
+            "Density, decoration and materials are independent of approach and generation order");
+    }
+    check(first.chunk_owner(direct) == first.chunk_owner(alternate), "Paths share the same chunk ownership");
+    const auto far = straight(500);
+    check(first.chunk_owner(far) == second.chunk_owner(around_corner(far)), "Remote ownership is canonical");
+    for (const auto& nearby : neighborhood(origin, 5)) {
+        const auto owner = first.chunk_owner(nearby.frame);
+        const auto family = neighborhood(nearby.frame, chunk_tree_levels-1);
+        check(std::ranges::any_of(family, [&](const auto& tile) { return tile.frame.center == owner; }),
+            "Every column is at most two parent edges from its chunk landmark");
+    }
+
+    first.set(direct, -80000000, Material::air);
+    first.set(direct, 80000000, Material::planks);
+    const auto original = first.get(direct, 80000001);
+    first.set(direct, 80000001, Material::planks);
+    first.set(direct, 80000001, original);
+    check(!first.edits().contains({direct.center, 80000001}), "Restoring generated material removes its edit");
+    for (int i = 0; i < 800; ++i) first.get(origin, 10000+i*16);
+    check(first.resident_chunks() <= 768, "Vertical travel has bounded resident chunks");
+    check(first.get(alternate, -80000000) == Material::air, "Negative edits survive eviction");
+    check(first.get(alternate, 80000000) == Material::planks, "Positive edits survive eviction");
+
+    int cave_columns{};
+    std::unordered_set<std::int64_t> elevations;
+    for (const auto& tile : neighborhood(origin, 4)) {
+        const auto top = first.surface(tile.frame);
+        elevations.insert(top);
+        bool solid_seen = false;
+        bool cave_seen = false;
+        for (auto y = top; y >= top-40; --y) {
+            if (first.density(tile.frame, y) > 0) solid_seen = true;
+            else if (solid_seen) cave_seen = true;
+        }
+        cave_columns += cave_seen;
+    }
+    check(elevations.size() >= 8, "Terrain sample has meaningful height variation");
+    check(cave_columns >= 10, "Terrain sample contains enclosed density breaks");
+}
+
+void crafting() {
+    Inventory inventory;
+    inventory.grid[4] = {Material::wood, 2};
+    check(inventory.result() == Stack{Material::planks, 4}, "Hand recipe permits offsets");
+    check(inventory.craft() && inventory.cursor == Stack{Material::planks, 4}, "Output consumes one input");
+    check(inventory.grid[4] == Stack{Material::wood, 1}, "Unconsumed logs remain");
+    check(inventory.close(), "Closing returns cursor and inputs");
+    for (int i : {0, 1, 3, 4}) inventory.grid[i] = {Material::planks, 1};
+    check(inventory.result() == Stack{Material::crafting_table, 1}, "Four planks make a crafting table");
+    inventory.grid = {};
+    inventory.station = Station::table;
+    for (int i : {0, 1, 2}) inventory.grid[i] = {Material::stone, 1};
+    for (int i : {4, 7}) inventory.grid[i] = {Material::sticks, 1};
+    check(inventory.result() == Stack{Material::stone_tool, 1}, "Three-by-three pickaxe recipe");
+    inventory.grid[8] = {Material::stone, 1};
+    check(!inventory.result().count, "Extra items invalidate a shaped recipe");
+    inventory.grid = {};
+    inventory.station = Station::furnace;
+    inventory.grid[0] = {Material::iron_ore, 2};
+    inventory.grid[1] = {Material::coal_ore, 1};
+    check(inventory.craft() && inventory.cursor == Stack{Material::iron_bar, 1}, "Furnace consumes ore and coal");
+    check(inventory.grid[0].count == 1 && !inventory.grid[1].count, "Furnace consumes one of each input");
+    inventory.slots.fill({Material::stone, 64});
+    const auto slots = inventory.slots;
+    check(!inventory.close() && inventory.slots == slots && inventory.cursor.count == 1,
+        "Closing a full inventory is transactional");
+}
+
+void play() {
+    Game game(11);
+    game.player.tile = Frame{};
+    game.player.feet = {100, 0};
+    game.player.view = identity;
+    game.player.pitch = 0;
+    for (auto& tile : neighborhood(Frame{}, 4)) game.world.set(tile.frame, 99, Material::stone);
+    const Frame root;
+    const auto forward = root.across(2);
+    const auto beyond = forward.across(3);
+    game.world.set(beyond, 101, Material::wood);
+    auto hit = game.target();
+    check(hit && hit->tile.center == beyond.center && hit->adjacent.center == forward.center,
+        "Center ray crosses the same two horizontal faces as visible geometry");
+    check(game.mine(*hit) && game.world.get(beyond, 101) == Material::air, "Mine removes the targeted block");
+    check(game.inventory.held() == Stack{Material::wood, 1}, "Mine gives the material to the inventory");
+    game.world.set(beyond, 101, Material::stone);
+    hit = game.target();
+    check(hit && game.use(*hit) && game.world.get(forward, 101) == Material::wood,
+        "Place selects the adjacent air cube");
+    game.inventory.add({Material::stone, 1});
+    hit = game.target();
+    check(hit && !game.use(*hit) && game.world.get(root, 101) == Material::air,
+        "Placing a block into the body is rejected");
+    for (int i = 0; i < 60; ++i) game.tick({0, 1}, 1.0/120);
+    check(game.player.tile.center == root.center && !game.intersects(game.player),
+        "Swept body stops at a side wall");
+    const auto lower = game.player.feet.layer;
+    for (int i = 0; i < 12; ++i) game.tick({0, 0, i == 0}, 1.0/120);
+    check(game.player.feet.relative_to(lower) > .48, "Jump uses an ordinary vertical displacement");
+    for (int i = 0; i < 100; ++i) game.tick({}, 1.0/120);
+    check(game.player.grounded && game.player.feet.layer == lower, "Player returns to the same ordinary layer");
+
+    game.world.set(forward, 101, Material::air);
+    game.world.set(beyond, 101, Material::air);
+    for (int i = 0; i < 72; ++i) game.tick({0, 1}, 1.0/120);
+    check(game.player.tile.center != root.center && game.player.feet.layer == lower, "Horizontal crossing keeps one vertical grid");
+    check(outside_face({game.player.view[0][0], game.player.view[1][0], game.player.view[2][0]}) < 0,
+        "Continuous pose stays inside its rebased tile");
+}
+
+void saves() {
+    const auto folder = std::filesystem::temp_directory_path()
+        / ("hyperbolicraft-test-" + std::to_string(std::filesystem::file_time_type::clock::now().time_since_epoch().count()));
+    const auto path = folder/"world.hcraft";
+    {
+        const WorldLock lock(path);
+        bool failed{};
+        try { const WorldLock competing(path); } catch (const std::system_error&) { failed = true; }
+        check(failed, "A second player process cannot acquire the same world");
+    }
+    const WorldLock lock(path);
+    Game game(31);
+    game.player.tile = straight(90);
+    game.player.feet = {107410, .2345};
+    game.world.set(game.player.tile, 107410, Material::crafting_table);
+    game.inventory.slots[3] = {Material::iron_tool, 1, 103};
+    game.inventory.selected = 3;
+    game.inventory_open = true;
+    game.inventory.grid[1] = {Material::pine_wood, 2};
+    save_game(path, game);
+    auto loaded = load_game(path, 9999);
+    check(loaded.world.seed() == 31 && loaded.player.tile == game.player.tile
+        && loaded.player.feet.fraction == game.player.feet.fraction && loaded.player.feet.layer == 107410,
+        "Exact horizontal frame and large vertical position survive round trip");
+    check(loaded.world.get(around_corner(game.player.tile), 107410) == Material::crafting_table,
+        "Persistent edit remains reachable through a different path");
+    check(loaded.inventory.slots == game.inventory.slots
+        && loaded.inventory.grid == game.inventory.grid && loaded.inventory_open, "Inventory survives round trip");
+    std::ofstream(path, std::ios::app) << "unexpected";
+    bool rejected{};
+    try { static_cast<void>(load_game(path, 1)); } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "Corrupt saves are rejected");
+    std::filesystem::remove_all(folder);
+}
+
+}  // namespace
+
+int main() {
+    try {
+        topology();
+        world();
+        crafting();
+        play();
+        saves();
+        std::cout << "Topology, terrain, crafting, collision, targeting and persistence passed.\n";
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
