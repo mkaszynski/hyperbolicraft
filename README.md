@@ -45,7 +45,9 @@ Each tile chooses a parent among its four neighbors using exact distance orderin
 
 The camera starts rendering nearby columns immediately and extends its view toward a limit of ten horizontal face crossings. It prioritizes visible geometry by distance, limits uploads and mesh memory, and adjusts the number of drawn columns based on recent frame times. Fog blends into the prepared horizon during movement and turns. F3 shows the active distance. Cached meshes are reused across changes in the viewing frame. Edits invalidate the changed column and its face neighbors.
 
-Under the display mapping, a small lateral span at range \(r\) shrinks approximately as \(1/\sinh r\). Vertical spans receive the same distance-dependent shrinkage in the center of the view. Picking inverts that mapping and crosses exact tile faces and vertical layers in order.
+The camera uses a centered Poincaré disk for the horizontal plane. Its local scale \(2/(1+\cosh r)\) applies to horizontal lengths both toward and across the view. The camera applies that scale to vertical spans around a plane slightly below eye level. This keeps local block proportions near the center of view and changes how surfaces visibly recede. Fog still uses world distance. [Hyperbolic geometry reference](https://math.uchicago.edu/~dannyc/books/3manifolds/3_manifolds_chapter_2.pdf#page=7)
+
+The outlines, clipping planes, and picking ray use the same projection. The ray follows a horizontal geodesic and solves vertical intersections analytically, including when a shallow aim crosses the same height twice.
 
 Horizontal wall contacts remove the component of movement that enters the block, so the player can slide along a wall even while moving diagonally toward it. Vertical movement uses Hypercraft's gravity of 36 blocks per second squared and a 1.5-block jump.
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "topology.hpp"
+#include "projection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +11,7 @@ namespace hc {
 
 inline constexpr double half_vertical_fov = 32.5 * std::numbers::pi / 180.0;
 inline constexpr double near_plane = .035;
+inline constexpr double far_plane = 64;
 
 struct ViewCone {
     ViewCone(double pitch, double aspect, double margin = 1.0) {
@@ -24,19 +25,26 @@ struct ViewCone {
         for (auto& plane : planes_) {
             plane.x /= edge_length;
             plane.z /= edge_length;
-            plane.normal_squared = plane.x*plane.x + plane.z*plane.z;
+            // Divide the clip inequality by the positive disk scale. The
+            // result is linear in hyperboloid coordinates and world height.
+            plane.time = -.5*(projection_pivot*plane.y+plane.offset);
+            plane.offset = -.5*(projection_pivot*plane.y-plane.offset);
+            plane.normal_squared = plane.x*plane.x + plane.z*plane.z - plane.time*plane.time;
         }
     }
 
     bool intersects(const Vec& center, double bottom, double top) const {
         // A bounding hyperbolic disk encloses the square. On the hyperboloid
-        // its support in any spatial direction has this closed form.
+        // its support is bounded even for a plane with a time coefficient.
         static const double radius_cosine = square_point(0, 0)[0];
         static const double radius_sine = std::sqrt(radius_cosine*radius_cosine - 1);
         for (const auto& plane : planes_) {
-            const double projection = plane.x*center[1] + plane.z*center[2];
-            const double support = radius_cosine*projection
-                + radius_sine*std::sqrt(plane.normal_squared + projection*projection);
+            const double projection = plane.x*center[1] + plane.z*center[2] + plane.time*center[0];
+            const double tangent = std::sqrt(std::max(0.0, plane.normal_squared + projection*projection));
+            double support = radius_cosine*projection + radius_sine*tangent;
+            if (projection < 0 && plane.normal_squared < 0 && radius_cosine*tangent < -radius_sine*projection) {
+                support = -std::sqrt(-plane.normal_squared);
+            }
             if (support + plane.y*(plane.y >= 0 ? top : bottom) < plane.offset) return false;
         }
         return true;
@@ -45,6 +53,7 @@ struct ViewCone {
 private:
     struct Plane {
         double x, z, y, offset;
+        double time{};
         double normal_squared{};
     };
     std::array<Plane, 5> planes_{};

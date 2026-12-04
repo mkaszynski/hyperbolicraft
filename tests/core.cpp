@@ -60,6 +60,68 @@ void topology() {
     check(unique == 1 && map.size() > 70 && map.size() < 300, "Local streaming graph is deduplicated");
 }
 
+void camera_projection() {
+    constexpr double step = 1e-5;
+    for (const double r : {0.0, .5, 1.5, 3.0, 6.0, 8.0}) {
+        const Vec origin{1, 0, 0};
+        const auto frame = boost(0, r);
+        const auto point = transform_point(frame, origin);
+        const auto center = project_for_camera(point, -projection_pivot);
+        const auto sideways = project_for_camera(transform_point(frame, {std::cosh(step*edge_length),
+            std::sinh(step*edge_length), 0}), -projection_pivot);
+        const auto forward = project_for_camera(transform_point(boost(0, r+step*edge_length), origin), -projection_pivot);
+        const auto higher = project_for_camera(point, -projection_pivot+step);
+        const double width = sideways.x-center.x;
+        check(width > 0 && std::abs((forward.forward-center.forward)/width-1) < 2e-5,
+            "Equal world lengths have equal local width and depth scale");
+        check(std::abs((higher.y-center.y)/width-1) < 2e-5,
+            "The same distance scale applies to block height");
+    }
+
+    const auto floor_at = [](double r) {
+        const auto point = project_for_camera({std::cosh(r), 0, std::sinh(r)}, -eye_height);
+        return point.y/point.forward;
+    };
+    const double old_floor_spacing = eye_height*edge_length*(1/std::sinh(2.0)-1/std::sinh(3.0));
+    check(floor_at(3)-floor_at(2) > 0 && floor_at(3)-floor_at(2) < old_floor_spacing,
+        "The change also shortens depth edges after the perspective divide");
+
+    for (const double pitch : {-1.54, -.7, -.1, 0.0, .7, 1.54}) {
+        const CameraRay ray(pitch);
+        for (const double r : {.025, .5, 1.1, 2.3, 4.0, 6.5}) {
+            const double t = ray.face_parameter(std::tanh(r));
+            const double height = ray.height(t);
+            const auto screen = project_for_camera({std::cosh(r), 0, std::sinh(r)}, height);
+            check(std::abs(ray.horizontal_distance(t)*edge_length-r) < 1e-9,
+                "The optical ray uses the same horizontal distance as rendering");
+            check(std::abs(std::cos(pitch)*screen.y-std::sin(pitch)*screen.forward) < 1e-9,
+                "Crosshair picking matches the rendered center ray");
+            const int step_direction = ray.height(t+1e-7) > height ? 1 : -1;
+            check(std::abs(ray.layer_parameter(height, step_direction, t-.000001)-t) < 1e-8,
+                "The picker inverts a vertical block boundary");
+        }
+    }
+
+    const CameraRay turning(-.1);
+    const double descending = turning.layer_parameter(-.016, -1, 0);
+    const double ascending = turning.layer_parameter(-.016, 1, descending);
+    check(std::isfinite(descending) && std::isfinite(ascending) && ascending > descending
+        && std::abs(turning.height(descending)+.016) < 1e-10
+        && std::abs(turning.height(ascending)+.016) < 1e-10,
+        "A shallow downward ray can meet the same plane twice without repeating a crossing");
+
+    Game game(531);
+    game.player.feet = {100, 0};
+    game.player.view = identity;
+    game.player.pitch = 0;
+    const auto third = Frame{}.across(2).across(3).across(2);
+    game.world.set(third, 101, Material::stone);
+    game.world.set(third, 102, Material::wood);
+    const auto hit = game.target();
+    check(hit && hit->tile.center == third.center && hit->layer == 102 && hit->material == Material::wood,
+        "The world picker selects the block under the new projection");
+}
+
 void render_distance() {
     ViewBudget budget;
     const auto initial = budget.columns();
@@ -92,10 +154,10 @@ void render_distance() {
                 std::array{1.0, 1.0}, std::array{0.0, 1.0}}) {
                 const auto point = transform_point(tile.local, square_point(uv[0], uv[1]));
                 for (const double h : {-2.0, 1.0}) {
-                    const double depth = std::cos(pitch)*point[2]/edge_length + std::sin(pitch)*h;
-                    const double up = std::cos(pitch)*h - std::sin(pitch)*point[2]/edge_length;
-                    const double side = point[1]/edge_length;
-                    if (depth > near_plane && std::abs(up) < slope*depth && std::abs(side) < 1.6*slope*depth) {
+                    const auto view = project_for_camera(point, h);
+                    const double depth = std::cos(pitch)*view.forward + std::sin(pitch)*view.y;
+                    const double up = std::cos(pitch)*view.y - std::sin(pitch)*view.forward;
+                    if (depth > near_plane && std::abs(up) < slope*depth && std::abs(view.x) < 1.6*slope*depth) {
                         check(tilted.intersects(center, -2, 1), "A tile with a visible corner is never culled");
                     }
                 }
@@ -302,6 +364,7 @@ void saves() {
 int main() {
     try {
         topology();
+        camera_projection();
         render_distance();
         world();
         crafting();

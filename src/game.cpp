@@ -1,7 +1,7 @@
 #include "game.hpp"
+#include "projection.hpp"
 
 #include <algorithm>
-#include <limits>
 #include <vector>
 
 namespace hc {
@@ -240,29 +240,28 @@ std::optional<Hit> Game::target(double max_reach) {
     std::int64_t layer = eye.layer;
     Vec origin = column(player.view, 0);
     Vec direction = column(player.view, 2);
-    const double horizontal_rate = std::cos(player.pitch)*edge_length;
-    const double vertical_rate = std::sin(player.pitch);
-    const int rise = vertical_rate > 0 ? 1 : -1;
+    const CameraRay ray(player.pitch);
     double start = 0;
     for (int steps = 0; steps < 80; ++steps) {
-        double end = std::numeric_limits<double>::infinity();
+        const double lower = static_cast<double>(layer-eye.layer) - eye.fraction;
+        const double down = ray.layer_parameter(lower, -1, start);
+        const double up = ray.layer_parameter(lower+1, 1, start);
+        const int rise = up < down ? 1 : -1;
+        double end = std::min(up, down);
         int crossed = -1;
-        if (std::abs(vertical_rate) > 1e-10) {
-            end = (static_cast<double>(layer-eye.layer) + (rise > 0 ? 1 : 0) - eye.fraction)/vertical_rate;
-        }
         for (int side = 0; side < 4; ++side) {
             const double rate = face_value(direction, side);
             if (rate <= 1e-10) continue;
             const double tangent = -face_value(origin, side)/rate;
             if (tangent < -1e-10 || tangent >= 1) continue;
-            const double t = std::max(0.0, tangent)/(std::sqrt(1-tangent*tangent)*horizontal_rate);
+            const double t = ray.face_parameter(std::max(0.0, tangent));
             if (t+1e-9 >= start && t < end-1e-9) {
                 end = t;
                 crossed = side;
             }
         }
         if (!std::isfinite(end)) return std::nullopt;
-        const double distance = std::hypot(std::asinh(end*horizontal_rate)/edge_length, end*vertical_rate);
+        const double distance = std::hypot(ray.horizontal_distance(end), ray.height(end));
         if (distance > max_reach) return std::nullopt;
 
         const auto previous_tile = tile;

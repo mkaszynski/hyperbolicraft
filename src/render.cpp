@@ -308,16 +308,20 @@ GLuint world_program() {
 uniform mat3 observer;
 uniform float eye;
 uniform float edge;
+uniform float projection_pivot;
 varying vec2 uv;
 varying vec4 tint;
 varying vec3 radial;
 void main() {
     vec3 position = observer * gl_Vertex.xyz;
-    vec3 view = vec3(position.y / edge, gl_Vertex.w - eye, -position.z / edge);
+    float height = gl_Vertex.w - eye;
+    float scale = 2.0 / (1.0 + position.x);
+    vec3 view = vec3(scale * position.y / edge, scale * (height + projection_pivot) - projection_pivot,
+        -scale * position.z / edge);
     gl_Position = gl_ModelViewProjectionMatrix * vec4(view, 1.0);
     uv = gl_MultiTexCoord0.xy;
     tint = gl_Color;
-    radial = vec3(position.yz, view.y);
+    radial = vec3(position.yz, height);
 }
 )shader";
     constexpr const char* fragment_source = R"shader(#version 120
@@ -668,9 +672,8 @@ struct Renderer::Data {
         glDisable(GL_BLEND);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
-        constexpr double far = 11000.0;
         const double half = near_plane*std::tan(half_vertical_fov);
-        glFrustum(-half*aspect, half*aspect, -half, half, near_plane, far);
+        glFrustum(-half*aspect, half*aspect, -half, half, near_plane, far_plane);
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glRotated(-game.player.pitch*180.0/std::numbers::pi, 1, 0, 0);
@@ -679,6 +682,7 @@ struct Renderer::Data {
         const auto observer_location = glGetUniformLocation(program, "observer");
         glUniform1f(glGetUniformLocation(program, "eye"), static_cast<float>(eye));
         glUniform1f(glGetUniformLocation(program, "edge"), static_cast<float>(edge_length));
+        glUniform1f(glGetUniformLocation(program, "projection_pivot"), static_cast<float>(projection_pivot));
         glUniform2f(glGetUniformLocation(program, "fog_range"), fog_distance*.70, fog_distance);
         glUniform3fv(glGetUniformLocation(program, "fog_color"), 1, sky.data());
         glUniform1i(glGetUniformLocation(program, "atlas"), 0);
@@ -749,8 +753,8 @@ struct Renderer::Data {
                 constexpr std::array endpoints{std::array{0.0, 0.0}, std::array{1.0, 0.0},
                     std::array{1.0, 1.0}, std::array{0.0, 1.0}};
                 const auto point = [&](double u, double v, double y) {
-                    const auto p = transform_point(model, square_point(u, v));
-                    glVertex3d(p[1]/edge_length, y, -p[2]/edge_length);
+                    const auto p = project_for_camera(transform_point(model, square_point(u, v)), y);
+                    glVertex3d(p.x, p.y, -p.forward);
                 };
                 glEnable(GL_POLYGON_OFFSET_LINE);
                 glPolygonOffset(-2, -2);
@@ -930,6 +934,12 @@ bool Renderer::center_has_sky() const {
             && std::abs(pixels[i+2]-255*sky[2]) < 1.1F) return true;
     }
     return false;
+}
+
+float Renderer::center_depth() const {
+    float depth = 1;
+    glReadPixels(data_->width/2, data_->height/2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    return depth;
 }
 
 }  // namespace hc

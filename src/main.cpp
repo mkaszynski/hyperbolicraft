@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "render_distance.hpp"
 #include "save.hpp"
 
 #include <SDL_ttf.h>
@@ -351,6 +352,34 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     for (int frame = 0; frame < 40; ++frame) renderer.draw(game, std::nullopt, controls.view);
     if (renderer.center_has_sky()) throw std::runtime_error("Visible gap in the flat tiled floor");
     renderer.screenshot(config.smoke/"tiling.png");
+
+    const auto traversal_start = game.player;
+    game.player.view = identity;
+    game.player.pitch = 0;
+    const auto near_tile = first.across(2).across(3);
+    const auto far_tile = near_tile.across(2);
+    game.world.set(near_tile, floor+2, Material::stone);
+    game.world.set(far_tile, floor+3, Material::wood);
+    const auto check_depth = [&](const Frame& tile, std::int64_t layer, int face_crossings) {
+        const auto hit = game.target();
+        if (!hit || hit->tile.center != tile.center || hit->layer != layer) {
+            throw std::runtime_error("The crosshair picked a different block than the depth fixture expected");
+        }
+        for (int frame = 0; frame < 16; ++frame) renderer.draw(game, std::nullopt, controls.view);
+        const double r = (2*face_crossings-1)*std::atanh(half_width);
+        const double optical_depth = CameraRay(0).face_parameter(std::tanh(r));
+        const double expected = far_plane/(far_plane-near_plane)*(1-near_plane/optical_depth);
+        if (std::abs(renderer.center_depth()-expected) > .0012) {
+            throw std::runtime_error("Rendered depth at the crosshair disagreed with picking");
+        }
+    };
+    check_depth(near_tile, floor+2, 2);
+    game.world.set(near_tile, floor+2, Material::air);
+    check_depth(far_tile, floor+3, 3);
+    renderer.screenshot(config.smoke/"projection-depth.png");
+    game.world.set(far_tile, floor+3, Material::air);
+    game.player = traversal_start;
+
     const auto started = Clock::now();
     std::vector<double> timings;
     timings.reserve(110);
@@ -366,7 +395,7 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     renderer.draw(game, std::nullopt, controls.view);
     if (game.player.tile.center == first.center || game.player.feet.layer != floor+1
         || renderer.center_has_sky()) throw std::runtime_error("Floor disappeared during streamed travel");
-    std::cout << "Rendered terrain and exercised crafting, targeting, mining, placement, reload, and tiled-floor travel.\n";
+    std::cout << "Rendered terrain and exercised crafting, depth, targeting, mining, placement, reload, and tiled-floor travel.\n";
     std::ranges::sort(timings);
     std::cout << "Rendered traversal: " << Seconds(Clock::now()-started).count()
         << " s for 110 frames, p95 " << timings[104] << " ms.\n";
