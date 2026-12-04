@@ -62,87 +62,59 @@ void topology() {
 
 void camera_projection() {
     constexpr double step = 1e-5;
-    const double level_compression = radial_height_blend(0);
+    const double delta = step*edge_length;
     for (const double r : {0.0, .5, 1.5, 3.0, 6.0, 8.0}) {
-        const Vec origin{1, 0, 0};
-        const auto frame = boost(0, r);
-        const auto point = transform_point(frame, origin);
-        const auto center = project_for_camera(point, -projection_pivot, level_compression);
-        const auto sideways = project_for_camera(transform_point(frame, {std::cosh(step*edge_length),
-            std::sinh(step*edge_length), 0}), -projection_pivot, level_compression);
-        const auto forward = project_for_camera(transform_point(boost(0, r+step*edge_length), origin),
-            -projection_pivot, level_compression);
-        const auto higher = project_for_camera(point, -projection_pivot+step, level_compression);
-        const double width = sideways.x-center.x;
-        check(width > 0 && std::abs((forward.forward-center.forward)/width-1) < 2e-5,
-            "Equal world lengths have equal local width and depth scale");
-        check(std::abs((higher.y-center.y)/width-1) < 2e-5,
-            "The same distance scale applies to block height");
+        const auto center = project_for_camera({std::cosh(r), 0, std::sinh(r)}, 0);
+        const auto forward = project_for_camera({std::cosh(r+delta), 0, std::sinh(r+delta)}, 0);
+        const auto sideways = project_for_camera(transform_point(boost(0, r),
+            {std::cosh(delta), std::sinh(delta), 0}), 0);
+        const auto higher = project_for_camera({std::cosh(r), 0, std::sinh(r)}, step);
+        const double transverse = r == 0 ? 1 : r/std::sinh(r);
+        check(std::abs(center.forward-r/edge_length) < 1e-12
+            && std::abs((forward.forward-center.forward)/step-1) < 1e-9
+            && std::abs((higher.y-center.y)/step-1) < 1e-12,
+            "The camera keeps actual radial distances and vertical heights");
+        check(std::abs(sideways.x/step-transverse) < 1e-8,
+            "The angular width shrinks according to the hyperbolic metric");
     }
 
-    const auto floor_at = [level_compression](double r) {
-        const auto point = project_for_camera({std::cosh(r), 0, std::sinh(r)}, -eye_height, level_compression);
-        return point.y/point.forward;
+    // Compare equal short segments on the top of the tower's attached block.
+    const double r = 3*std::atanh(half_width);
+    constexpr double pitch = -1.246;
+    const auto screen = [](const Vec& point) {
+        const auto view = project_for_camera(point, -eye_height-1);
+        const double depth = std::cos(pitch)*view.forward + std::sin(pitch)*view.y;
+        return std::array{view.x/depth, (std::cos(pitch)*view.y-std::sin(pitch)*view.forward)/depth};
     };
-    const double old_floor_spacing = eye_height*edge_length*(1/std::sinh(2.0)-1/std::sinh(3.0));
-    check(floor_at(3)-floor_at(2) > 0 && floor_at(3)-floor_at(2) < old_floor_spacing,
-        "The change also shortens depth edges after the perspective divide");
+    const auto center = screen({std::cosh(r), 0, std::sinh(r)});
+    const auto side = screen(transform_point(boost(0, r), {std::cosh(delta), std::sinh(delta), 0}));
+    const auto ahead = screen({std::cosh(r+delta), 0, std::sinh(r+delta)});
+    const double tower_aspect = (ahead[1]-center[1])/side[0];
+    check(tower_aspect > 1.2 && tower_aspect < 1.4,
+        "The tower uses intrinsic perspective with limited top-face stretching");
 
-    const auto floor_aspect = [&](double r, double drop, double pitch, double compression) {
-        const double delta = step*edge_length;
-        const auto screen = [&](const Vec& point) {
-            const auto view = project_for_camera(point, -drop, compression);
-            const double depth = std::cos(pitch)*view.forward + std::sin(pitch)*view.y;
-            return std::array{view.x/depth, (std::cos(pitch)*view.y-std::sin(pitch)*view.forward)/depth};
-        };
-        const auto center = screen({std::cosh(r), 0, std::sinh(r)});
-        const auto side = screen(transform_point(boost(0, r), {std::cosh(delta), std::sinh(delta), 0}));
-        const auto ahead = screen({std::cosh(r+delta), 0, std::sinh(r+delta)});
-        return std::abs((ahead[1]-center[1])/(side[0]-center[0]));
-    };
-    constexpr double tower_pitch = -1.246;
-    const double neighbor_far_edge = 3*std::atanh(half_width);
-    const double tower_aspect = floor_aspect(neighbor_far_edge, eye_height+1, tower_pitch,
-        radial_height_blend(tower_pitch));
-    check(tower_aspect > .85 && tower_aspect < 1.05,
-        "A lower block beside the tower keeps its proportions through the perspective divide");
-    constexpr double oblique = -35*std::numbers::pi/180;
-    const double oblique_aspect = floor_aspect(neighbor_far_edge, eye_height+1, oblique,
-        radial_height_blend(oblique));
-    check(oblique_aspect > .85 && oblique_aspect < 1.35,
-        "An intermediate pitch also limits depth stretching");
-    for (const double drop : {eye_height, eye_height+1, eye_height+4}) {
-        constexpr double overhead = -std::numbers::pi/2;
-        for (const double r : {.5, 1.5, 2.8}) {
-            check(std::abs(floor_aspect(r, drop, overhead, radial_height_blend(overhead))-1) < 1e-4,
-                "Looking straight down preserves local top-face proportions at any height");
+    for (const double angle : {-1.54, -.7, -.1, 0.0, .7, 1.54}) {
+        const CameraRay ray(angle);
+        for (const double t : {.025, .5, 1.1, 2.3, 4.0, 6.5}) {
+            const double radius = t*edge_length*std::cos(angle);
+            const double height = t*std::sin(angle);
+            const auto view = project_for_camera({std::cosh(radius), 0, std::sinh(radius)}, height);
+            check(std::abs(ray.face_parameter(std::tanh(radius))-t) < 1e-9,
+                "Horizontal targeting uses the same geodesic as the camera");
+            check(std::abs(std::cos(angle)*view.y-std::sin(angle)*view.forward) < 1e-12,
+                "The rendered center ray matches crosshair targeting");
+            if (angle != 0) {
+                const int direction = angle > 0 ? 1 : -1;
+                check(std::abs(ray.layer_parameter(height, direction, 0)-t) < 1e-12
+                    && !std::isfinite(ray.layer_parameter(height, -direction, 0))
+                    && !std::isfinite(ray.layer_parameter(height, direction, t+.00001)),
+                    "The ray crosses a layer once in the direction of travel");
+            }
         }
     }
-
-    for (const double pitch : {-1.54, -.7, -.1, 0.0, .7, 1.54}) {
-        const CameraRay ray(pitch);
-        const double compression = radial_height_blend(pitch);
-        for (const double r : {.025, .5, 1.1, 2.3, 4.0, 6.5}) {
-            const double t = ray.face_parameter(std::tanh(r));
-            const double height = ray.height(t);
-            const auto screen = project_for_camera({std::cosh(r), 0, std::sinh(r)}, height, compression);
-            check(std::abs(ray.horizontal_distance(t)*edge_length-r) < 1e-9,
-                "The optical ray uses the same horizontal distance as rendering");
-            check(std::abs(std::cos(pitch)*screen.y-std::sin(pitch)*screen.forward) < 1e-9,
-                "Crosshair picking matches the rendered center ray");
-            const int step_direction = ray.height(t+1e-7) > height ? 1 : -1;
-            check(std::abs(ray.layer_parameter(height, step_direction, t-.000001)-t) < 1e-8,
-                "The picker inverts a vertical block boundary");
-        }
-    }
-
-    const CameraRay turning(-.1);
-    const double descending = turning.layer_parameter(-.016, -1, 0);
-    const double ascending = turning.layer_parameter(-.016, 1, descending);
-    check(std::isfinite(descending) && std::isfinite(ascending) && ascending > descending
-        && std::abs(turning.height(descending)+.016) < 1e-10
-        && std::abs(turning.height(ascending)+.016) < 1e-10,
-        "A shallow downward ray can meet the same plane twice without repeating a crossing");
+    check(!std::isfinite(CameraRay(0).layer_parameter(-1, -1, 0))
+        && !std::isfinite(CameraRay(std::numbers::pi/2).face_parameter(.5)),
+        "Exactly level and vertical rays skip parallel faces");
 
     Game game(531);
     game.player.feet = {100, 0};
@@ -151,9 +123,15 @@ void camera_projection() {
     const auto third = Frame{}.across(2).across(3).across(2);
     game.world.set(third, 101, Material::stone);
     game.world.set(third, 102, Material::wood);
-    const auto hit = game.target();
-    check(hit && hit->tile.center == third.center && hit->layer == 102 && hit->material == Material::wood,
-        "The world picker selects the block under the new projection");
+    const auto level_hit = game.target();
+    check(level_hit && level_hit->tile.center == third.center && level_hit->layer == 101
+        && level_hit->material == Material::stone,
+        "The crosshair stays at the same world height when looking level");
+    game.player.pitch = .2;
+    const auto raised_hit = game.target();
+    check(raised_hit && raised_hit->tile.center == third.center && raised_hit->layer == 102
+        && raised_hit->material == Material::wood,
+        "Looking up targets the next block layer");
 }
 
 void render_distance() {
@@ -184,12 +162,11 @@ void render_distance() {
         const auto center = transform_point(tile.local, {1, 0, 0});
         for (const double pitch : {-1.5, -.6, 0.0, .7, 1.5}) {
             const ViewCone tilted(pitch, 1.6);
-            const double compression = radial_height_blend(pitch);
             for (const auto& uv : {std::array{0.0, 0.0}, std::array{1.0, 0.0},
                 std::array{1.0, 1.0}, std::array{0.0, 1.0}}) {
                 const auto point = transform_point(tile.local, square_point(uv[0], uv[1]));
                 for (const double h : {-2.0, 1.0}) {
-                    const auto view = project_for_camera(point, h, compression);
+                    const auto view = project_for_camera(point, h);
                     const double depth = std::cos(pitch)*view.forward + std::sin(pitch)*view.y;
                     const double up = std::cos(pitch)*view.y - std::sin(pitch)*view.forward;
                     if (depth > near_plane && std::abs(up) < slope*depth && std::abs(view.x) < 1.6*slope*depth) {

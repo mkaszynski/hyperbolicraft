@@ -308,40 +308,35 @@ GLuint world_program() {
 uniform mat3 observer;
 uniform float eye;
 uniform float edge;
-uniform float projection_pivot;
-uniform float radial_height_blend;
-uniform vec3 height_curve;
 varying vec2 uv;
 varying vec4 tint;
-varying vec3 radial;
+varying vec3 fog_position;
 void main() {
     vec3 position = observer * gl_Vertex.xyz;
     float height = gl_Vertex.w - eye;
-    float scale = 2.0 / (1.0 + position.x);
-    float excess = max(0.0, abs(height) - height_curve.x);
-    float optical_height = height - sign(height) * height_curve.z * excess * (excess / (height_curve.y + excess));
-    float adjusted_height = optical_height - radial_height_blend * (1.0 - scale) * (optical_height + projection_pivot);
-    vec3 view = vec3(scale * position.y / edge, adjusted_height, -scale * position.z / edge);
+    float radius = length(position.yz);
+    // GLSL 1.20 has no asinh. The series keeps the ratio stable near zero.
+    float ratio = radius > 0.01 ? log(radius + sqrt(1.0 + radius * radius)) / radius
+                                : 1.0 - radius * radius / 6.0;
+    vec2 horizontal = (ratio / edge) * position.yz;
+    vec3 view = vec3(horizontal.x, height, -horizontal.y);
     gl_Position = gl_ModelViewProjectionMatrix * vec4(view, 1.0);
     uv = gl_MultiTexCoord0.xy;
     tint = gl_Color;
-    radial = vec3(position.yz, height);
+    fog_position = vec3(horizontal, height * 0.40);
 }
 )shader";
     constexpr const char* fragment_source = R"shader(#version 120
 uniform sampler2D atlas;
-uniform float edge;
 uniform vec2 fog_range;
 uniform vec3 fog_color;
 varying vec2 uv;
 varying vec4 tint;
-varying vec3 radial;
+varying vec3 fog_position;
 void main() {
     vec4 color = texture2D(atlas, uv) * tint;
     if (color.a < 0.16) discard;
-    float h = length(radial.xy);
-    float distance = length(vec2(log(h + sqrt(h*h + 1.0)) / edge, radial.z * 0.40));
-    float fog = smoothstep(fog_range.x, fog_range.y, distance);
+    float fog = smoothstep(fog_range.x, fog_range.y, length(fog_position));
     gl_FragColor = vec4(mix(color.rgb, fog_color, fog), mix(color.a, 1.0, fog));
 }
 )shader";
@@ -667,7 +662,6 @@ struct Renderer::Data {
         const auto observer = update_view(game.player);
         const double aspect = static_cast<double>(width)/height;
         const double eye = game.player.feet.relative_to(view.level)+eye_height;
-        const double compression = radial_height_blend(game.player.pitch);
         stream(game, observer, eye, aspect);
         const ViewCone cone(game.player.pitch, aspect);
         drawn_columns = 0;
@@ -687,10 +681,6 @@ struct Renderer::Data {
         const auto observer_location = glGetUniformLocation(program, "observer");
         glUniform1f(glGetUniformLocation(program, "eye"), static_cast<float>(eye));
         glUniform1f(glGetUniformLocation(program, "edge"), static_cast<float>(edge_length));
-        glUniform1f(glGetUniformLocation(program, "projection_pivot"), static_cast<float>(projection_pivot));
-        glUniform1f(glGetUniformLocation(program, "radial_height_blend"), static_cast<float>(compression));
-        glUniform3f(glGetUniformLocation(program, "height_curve"), unscaled_height, height_transition,
-            steep_height_reduction*(1-compression));
         glUniform2f(glGetUniformLocation(program, "fog_range"), fog_distance*.70, fog_distance);
         glUniform3fv(glGetUniformLocation(program, "fog_color"), 1, sky.data());
         glUniform1i(glGetUniformLocation(program, "atlas"), 0);
@@ -761,7 +751,7 @@ struct Renderer::Data {
                 constexpr std::array endpoints{std::array{0.0, 0.0}, std::array{1.0, 0.0},
                     std::array{1.0, 1.0}, std::array{0.0, 1.0}};
                 const auto point = [&](double u, double v, double y) {
-                    const auto p = project_for_camera(transform_point(model, square_point(u, v)), y, compression);
+                    const auto p = project_for_camera(transform_point(model, square_point(u, v)), y);
                     glVertex3d(p.x, p.y, -p.forward);
                 };
                 glEnable(GL_POLYGON_OFFSET_LINE);
@@ -944,9 +934,12 @@ bool Renderer::center_has_sky() const {
     return false;
 }
 
-float Renderer::center_depth() const {
+float Renderer::depth_at(double x, double y) const {
+    // The smoke scene supplies normalized device coordinates.
+    const int column = static_cast<int>((x+1)*.5*data_->width);
+    const int row = static_cast<int>((y+1)*.5*data_->height);
     float depth = 1;
-    glReadPixels(data_->width/2, data_->height/2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    glReadPixels(column, row, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
     return depth;
 }
 

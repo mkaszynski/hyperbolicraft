@@ -359,15 +359,17 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     const auto near_tile = first.across(2).across(3);
     const auto far_tile = near_tile.across(2);
     game.world.set(near_tile, floor+2, Material::stone);
-    game.world.set(far_tile, floor+3, Material::wood);
+    game.world.set(far_tile, floor+2, Material::wood);
+    const auto expected_depth = [](double optical_depth) {
+        return far_plane/(far_plane-near_plane)*(1-near_plane/optical_depth);
+    };
     const auto check_depth = [&](const Frame& tile, std::int64_t layer, double optical_depth) {
         const auto hit = game.target();
         if (!hit || hit->tile.center != tile.center || hit->layer != layer) {
             throw std::runtime_error("The crosshair picked a different block than the depth fixture expected");
         }
         for (int frame = 0; frame < 16; ++frame) renderer.draw(game, std::nullopt, controls.view);
-        const double expected = far_plane/(far_plane-near_plane)*(1-near_plane/optical_depth);
-        if (std::abs(renderer.center_depth()-expected) > .0012) {
+        if (std::abs(renderer.depth_at(0, 0)-expected_depth(optical_depth)) > .0012) {
             throw std::runtime_error("Rendered depth at the crosshair disagreed with picking");
         }
     };
@@ -377,9 +379,9 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     };
     check_depth(near_tile, floor+2, face_depth(2));
     game.world.set(near_tile, floor+2, Material::air);
-    check_depth(far_tile, floor+3, face_depth(3));
+    check_depth(far_tile, floor+2, face_depth(3));
     renderer.screenshot(config.smoke/"projection-depth.png");
-    game.world.set(far_tile, floor+3, Material::air);
+    game.world.set(far_tile, floor+2, Material::air);
     game.player = traversal_start;
 
     const auto started = Clock::now();
@@ -413,10 +415,20 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     for (int frame = 0; frame < 18; ++frame) renderer.draw(game, std::nullopt, controls.view);
     renderer.screenshot(config.smoke/"tower.png");
     const double distance = 2*std::atanh(half_width);
-    const double drop = -optical_height(-eye_height-1, radial_height_blend(game.player.pitch));
-    const double forward = 2*std::tanh(distance/2)/edge_length;
+    const double drop = eye_height+1;
+    const double forward = distance/edge_length;
     game.player.pitch = std::atan2(-drop, forward);
-    check_depth(attached, floor+3, std::hypot(drop, forward));
+    const double optical_depth = std::hypot(drop, forward);
+    check_depth(attached, floor+3, optical_depth);
+    // The same point on the top face follows rigid camera rotation off-center.
+    constexpr double tilt = .48;
+    game.player.pitch += tilt;
+    renderer.draw(game, std::nullopt, controls.view);
+    const double screen_y = -std::tan(tilt)/std::tan(half_vertical_fov);
+    if (std::abs(renderer.depth_at(0, screen_y)-expected_depth(optical_depth*std::cos(tilt))) > .00025) {
+        throw std::runtime_error("Pitch changed the rendered height of the tower fixture");
+    }
+    renderer.screenshot(config.smoke/"tower-tilted.png");
 }
 
 void play(const Options& config, SDL_Window* window, Renderer& renderer) {

@@ -14,7 +14,7 @@ inline constexpr double near_plane = .035;
 inline constexpr double far_plane = 64;
 
 struct ViewCone {
-    ViewCone(double pitch, double aspect, double margin = 1.0) : compression_(radial_height_blend(pitch)) {
+    ViewCone(double pitch, double aspect, double margin = 1.0) {
         const double c = std::cos(pitch);
         const double s = std::sin(pitch);
         const double vertical = margin*std::tan(half_vertical_fov);
@@ -22,35 +22,20 @@ struct ViewCone {
         planes_ = {{{0, c, s, near_plane}, {1, horizontal*c, horizontal*s, 0},
             {-1, horizontal*c, horizontal*s, 0}, {0, vertical*c-s, vertical*s+c, 0},
             {0, vertical*c+s, vertical*s-c, 0}}};
+        // The tangent map preserves radial distances and contracts transverse
+        // distances. The world-space tile radius therefore bounds its image.
+        static const double radius = std::acosh(square_point(0, 0)[0])/edge_length;
         for (auto& plane : planes_) {
-            plane.x /= edge_length;
-            plane.z /= edge_length;
-            // Divide the clip inequality by the positive disk scale. At a
-            // fixed height the result is linear in hyperboloid coordinates.
-            plane.time = -.5*(compression_*projection_pivot*plane.y+plane.offset);
-            plane.time_per_height = .5*(1-compression_)*plane.y;
-            plane.spatial_squared = plane.x*plane.x + plane.z*plane.z;
+            plane.support = radius*std::hypot(plane.x, plane.z);
         }
     }
 
     bool intersects(const Vec& center, double bottom, double top) const {
-        // A bounding hyperbolic disk encloses the square. On the hyperboloid
-        // its support is bounded even for a plane with a time coefficient.
-        static const double radius_cosine = square_point(0, 0)[0];
-        static const double radius_sine = std::sqrt(radius_cosine*radius_cosine - 1);
-        const double low = optical_height(bottom, compression_);
-        const double high = optical_height(top, compression_);
+        const auto view = project_for_camera(center, 0);
         for (const auto& plane : planes_) {
-            const double height = plane.y >= 0 ? high : low;
-            const double time = plane.time + plane.time_per_height*height;
-            const double normal_squared = plane.spatial_squared - time*time;
-            const double projection = plane.x*center[1] + plane.z*center[2] + time*center[0];
-            const double tangent = std::sqrt(std::max(0.0, normal_squared + projection*projection));
-            double support = radius_cosine*projection + radius_sine*tangent;
-            if (projection < 0 && normal_squared < 0 && radius_cosine*tangent < -radius_sine*projection) {
-                support = -std::sqrt(-normal_squared);
-            }
-            if (support + plane.y*height < plane.offset + time) return false;
+            const double height = plane.y >= 0 ? top : bottom;
+            const double projection = plane.x*view.x + plane.z*view.forward + plane.y*height;
+            if (projection + plane.support < plane.offset) return false;
         }
         return true;
     }
@@ -58,12 +43,9 @@ struct ViewCone {
 private:
     struct Plane {
         double x, z, y, offset;
-        double time{};
-        double time_per_height{};
-        double spatial_squared{};
+        double support{};
     };
     std::array<Plane, 5> planes_{};
-    double compression_;
 };
 
 class ViewBudget {

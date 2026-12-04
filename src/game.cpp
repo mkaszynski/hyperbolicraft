@@ -260,9 +260,7 @@ std::optional<Hit> Game::target(double max_reach) {
                 crossed = side;
             }
         }
-        if (!std::isfinite(end)) return std::nullopt;
-        const double distance = std::hypot(ray.horizontal_distance(end), ray.height(end));
-        if (distance > max_reach) return std::nullopt;
+        if (!std::isfinite(end) || end > max_reach) return std::nullopt;
 
         const auto previous_tile = tile;
         const auto previous_layer = layer;
@@ -277,7 +275,7 @@ std::optional<Hit> Game::target(double max_reach) {
         const auto material = world.get(tile, layer);
         if (material != Material::air && material != Material::water) {
             const int face = crossed >= 0 ? crossed : (rise > 0 ? 4 : 5);
-            return Hit{tile, previous_tile, layer, previous_layer, face, material, distance};
+            return Hit{tile, previous_tile, layer, previous_layer, face, material, end};
         }
     }
     return std::nullopt;
