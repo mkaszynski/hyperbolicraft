@@ -62,15 +62,17 @@ void topology() {
 
 void camera_projection() {
     constexpr double step = 1e-5;
+    const double level_compression = radial_height_blend(0);
     for (const double r : {0.0, .5, 1.5, 3.0, 6.0, 8.0}) {
         const Vec origin{1, 0, 0};
         const auto frame = boost(0, r);
         const auto point = transform_point(frame, origin);
-        const auto center = project_for_camera(point, -projection_pivot);
+        const auto center = project_for_camera(point, -projection_pivot, level_compression);
         const auto sideways = project_for_camera(transform_point(frame, {std::cosh(step*edge_length),
-            std::sinh(step*edge_length), 0}), -projection_pivot);
-        const auto forward = project_for_camera(transform_point(boost(0, r+step*edge_length), origin), -projection_pivot);
-        const auto higher = project_for_camera(point, -projection_pivot+step);
+            std::sinh(step*edge_length), 0}), -projection_pivot, level_compression);
+        const auto forward = project_for_camera(transform_point(boost(0, r+step*edge_length), origin),
+            -projection_pivot, level_compression);
+        const auto higher = project_for_camera(point, -projection_pivot+step, level_compression);
         const double width = sideways.x-center.x;
         check(width > 0 && std::abs((forward.forward-center.forward)/width-1) < 2e-5,
             "Equal world lengths have equal local width and depth scale");
@@ -78,20 +80,52 @@ void camera_projection() {
             "The same distance scale applies to block height");
     }
 
-    const auto floor_at = [](double r) {
-        const auto point = project_for_camera({std::cosh(r), 0, std::sinh(r)}, -eye_height);
+    const auto floor_at = [level_compression](double r) {
+        const auto point = project_for_camera({std::cosh(r), 0, std::sinh(r)}, -eye_height, level_compression);
         return point.y/point.forward;
     };
     const double old_floor_spacing = eye_height*edge_length*(1/std::sinh(2.0)-1/std::sinh(3.0));
     check(floor_at(3)-floor_at(2) > 0 && floor_at(3)-floor_at(2) < old_floor_spacing,
         "The change also shortens depth edges after the perspective divide");
 
+    const auto floor_aspect = [&](double r, double drop, double pitch, double compression) {
+        const double delta = step*edge_length;
+        const auto screen = [&](const Vec& point) {
+            const auto view = project_for_camera(point, -drop, compression);
+            const double depth = std::cos(pitch)*view.forward + std::sin(pitch)*view.y;
+            return std::array{view.x/depth, (std::cos(pitch)*view.y-std::sin(pitch)*view.forward)/depth};
+        };
+        const auto center = screen({std::cosh(r), 0, std::sinh(r)});
+        const auto side = screen(transform_point(boost(0, r), {std::cosh(delta), std::sinh(delta), 0}));
+        const auto ahead = screen({std::cosh(r+delta), 0, std::sinh(r+delta)});
+        return std::abs((ahead[1]-center[1])/(side[0]-center[0]));
+    };
+    constexpr double tower_pitch = -1.246;
+    const double neighbor_far_edge = 3*std::atanh(half_width);
+    const double tower_aspect = floor_aspect(neighbor_far_edge, eye_height+1, tower_pitch,
+        radial_height_blend(tower_pitch));
+    check(tower_aspect > .85 && tower_aspect < 1.05,
+        "A lower block beside the tower keeps its proportions through the perspective divide");
+    constexpr double oblique = -35*std::numbers::pi/180;
+    const double oblique_aspect = floor_aspect(neighbor_far_edge, eye_height+1, oblique,
+        radial_height_blend(oblique));
+    check(oblique_aspect > .85 && oblique_aspect < 1.35,
+        "An intermediate pitch also limits depth stretching");
+    for (const double drop : {eye_height, eye_height+1, eye_height+4}) {
+        constexpr double overhead = -std::numbers::pi/2;
+        for (const double r : {.5, 1.5, 2.8}) {
+            check(std::abs(floor_aspect(r, drop, overhead, radial_height_blend(overhead))-1) < 1e-4,
+                "Looking straight down preserves local top-face proportions at any height");
+        }
+    }
+
     for (const double pitch : {-1.54, -.7, -.1, 0.0, .7, 1.54}) {
         const CameraRay ray(pitch);
+        const double compression = radial_height_blend(pitch);
         for (const double r : {.025, .5, 1.1, 2.3, 4.0, 6.5}) {
             const double t = ray.face_parameter(std::tanh(r));
             const double height = ray.height(t);
-            const auto screen = project_for_camera({std::cosh(r), 0, std::sinh(r)}, height);
+            const auto screen = project_for_camera({std::cosh(r), 0, std::sinh(r)}, height, compression);
             check(std::abs(ray.horizontal_distance(t)*edge_length-r) < 1e-9,
                 "The optical ray uses the same horizontal distance as rendering");
             check(std::abs(std::cos(pitch)*screen.y-std::sin(pitch)*screen.forward) < 1e-9,
@@ -150,11 +184,12 @@ void render_distance() {
         const auto center = transform_point(tile.local, {1, 0, 0});
         for (const double pitch : {-1.5, -.6, 0.0, .7, 1.5}) {
             const ViewCone tilted(pitch, 1.6);
+            const double compression = radial_height_blend(pitch);
             for (const auto& uv : {std::array{0.0, 0.0}, std::array{1.0, 0.0},
                 std::array{1.0, 1.0}, std::array{0.0, 1.0}}) {
                 const auto point = transform_point(tile.local, square_point(uv[0], uv[1]));
                 for (const double h : {-2.0, 1.0}) {
-                    const auto view = project_for_camera(point, h);
+                    const auto view = project_for_camera(point, h, compression);
                     const double depth = std::cos(pitch)*view.forward + std::sin(pitch)*view.y;
                     const double up = std::cos(pitch)*view.y - std::sin(pitch)*view.forward;
                     if (depth > near_plane && std::abs(up) < slope*depth && std::abs(view.x) < 1.6*slope*depth) {

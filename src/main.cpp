@@ -360,22 +360,24 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     const auto far_tile = near_tile.across(2);
     game.world.set(near_tile, floor+2, Material::stone);
     game.world.set(far_tile, floor+3, Material::wood);
-    const auto check_depth = [&](const Frame& tile, std::int64_t layer, int face_crossings) {
+    const auto check_depth = [&](const Frame& tile, std::int64_t layer, double optical_depth) {
         const auto hit = game.target();
         if (!hit || hit->tile.center != tile.center || hit->layer != layer) {
             throw std::runtime_error("The crosshair picked a different block than the depth fixture expected");
         }
         for (int frame = 0; frame < 16; ++frame) renderer.draw(game, std::nullopt, controls.view);
-        const double r = (2*face_crossings-1)*std::atanh(half_width);
-        const double optical_depth = CameraRay(0).face_parameter(std::tanh(r));
         const double expected = far_plane/(far_plane-near_plane)*(1-near_plane/optical_depth);
         if (std::abs(renderer.center_depth()-expected) > .0012) {
             throw std::runtime_error("Rendered depth at the crosshair disagreed with picking");
         }
     };
-    check_depth(near_tile, floor+2, 2);
+    const auto face_depth = [](int face_crossings) {
+        const double r = (2*face_crossings-1)*std::atanh(half_width);
+        return CameraRay(0).face_parameter(std::tanh(r));
+    };
+    check_depth(near_tile, floor+2, face_depth(2));
     game.world.set(near_tile, floor+2, Material::air);
-    check_depth(far_tile, floor+3, 3);
+    check_depth(far_tile, floor+3, face_depth(3));
     renderer.screenshot(config.smoke/"projection-depth.png");
     game.world.set(far_tile, floor+3, Material::air);
     game.player = traversal_start;
@@ -399,6 +401,22 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     std::ranges::sort(timings);
     std::cout << "Rendered traversal: " << Seconds(Clock::now()-started).count()
         << " s for 110 frames, p95 " << timings[104] << " ms.\n";
+
+    // A short tower with a lower block sharing one of its faces.
+    for (int layer = 1; layer <= 4; ++layer) game.world.set(first, floor+layer, Material::stone);
+    const auto attached = first.across(2);
+    game.world.set(attached, floor+3, Material::planks);
+    game.player.tile = first;
+    game.player.view = identity;
+    game.player.feet = {floor+5, 0};
+    game.player.pitch = -1.246;
+    for (int frame = 0; frame < 18; ++frame) renderer.draw(game, std::nullopt, controls.view);
+    renderer.screenshot(config.smoke/"tower.png");
+    const double distance = 2*std::atanh(half_width);
+    const double drop = -optical_height(-eye_height-1, radial_height_blend(game.player.pitch));
+    const double forward = 2*std::tanh(distance/2)/edge_length;
+    game.player.pitch = std::atan2(-drop, forward);
+    check_depth(attached, floor+3, std::hypot(drop, forward));
 }
 
 void play(const Options& config, SDL_Window* window, Renderer& renderer) {
