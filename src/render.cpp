@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "render_distance.hpp"
 
 #define GL_GLEXT_PROTOTYPES
 #include <SDL_opengl.h>
@@ -12,7 +13,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <deque>
+#include <future>
 #include <limits>
+#include <list>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -26,12 +29,14 @@ constexpr int atlas_width = 576;
 constexpr int atlas_height = 18;
 constexpr int atlas_stride = 18;
 constexpr int tile_pixels = 16;
-constexpr int view_tiles = 5;
-constexpr int mesh_columns_per_frame = 24;
-constexpr std::size_t mesh_cache_limit = 1200;
+constexpr int initial_view_steps = 5;
+constexpr int maximum_view_steps = 10;
+constexpr int mesh_columns_per_frame = 96;
+constexpr std::size_t mesh_cache_limit = 6500;
+constexpr std::size_t mesh_byte_limit = 64 * 1024 * 1024;
 constexpr int tessellation = 4;
-constexpr double fog_near = 2.7;
-constexpr double fog_far = 4.8;
+constexpr double starting_fog = 3.2;
+constexpr double maximum_fog = 7.4;
 constexpr std::int64_t view_height = 15;
 constexpr std::array<float, 3> sky{0.61F, 0.75F, 0.83F};
 
@@ -78,9 +83,16 @@ struct Vert {
 };
 
 struct View {
+    Frame anchor;
     std::int64_t level{};
-    std::vector<NearbyTile> columns;
-    std::size_t next_column{};
+    std::vector<NearbyTile> tracking;
+    std::vector<std::optional<Frame>> addresses;
+    std::unordered_map<Tile, std::size_t, TileHash> indices;
+};
+
+struct Candidate {
+    std::size_t index{};
+    double time{};
 };
 
 struct ColumnGeometry {
@@ -88,14 +100,22 @@ struct ColumnGeometry {
     std::vector<Vert> water;
 };
 
+using MeshOrder = std::list<Block>;
+
 struct Batch {
     Frame frame;
     std::array<Tile, 4> neighbors;
     GLuint buffer{};
     GLsizei solids{};
     GLsizei water{};
-    std::uint64_t touched{};
+    float min_height{}, max_height{};
+    std::size_t bytes{};
+    MeshOrder::iterator age;
 };
+
+Vec center(const Matrix& matrix) {
+    return {matrix[0][0], matrix[1][0], matrix[2][0]};
+}
 
 Matrix orientation(const Frame& from, const Frame& to) {
     Matrix result{{{1, 0, 0}, {0, 0, 0}, {0, 0, 0}}};
@@ -112,11 +132,11 @@ Matrix orientation(const Frame& from, const Frame& to) {
     return result;
 }
 
-const NearbyTile* find_tile(const View& mesh, const Frame& tile) {
-    const auto found = std::ranges::find_if(mesh.columns, [&](const auto& column) {
+const NearbyTile* find_tile(const View& view, const Frame& tile) {
+    const auto found = std::ranges::find_if(view.tracking, [&](const auto& column) {
         return column.frame.center == tile.center;
     });
-    return found == mesh.columns.end() ? nullptr : &*found;
+    return found == view.tracking.end() ? nullptr : &*found;
 }
 
 std::array<float, 2> tex_coords(Material material, double u, double v) {
@@ -384,9 +404,17 @@ struct Renderer::Data {
     GLuint atlas{};
     GLuint program{};
     View view;
+    std::vector<NearbyTile> offsets{neighborhood(Frame{}, initial_view_steps)};
+    std::future<std::vector<NearbyTile>> extended_offsets;
+    std::vector<Candidate> candidates;
     std::unordered_map<Block, Batch, BlockHash> meshes;
-    std::uint64_t frame_number{};
+    MeshOrder mesh_age;
+    std::size_t mesh_bytes{};
     std::uint64_t mesh_revision{};
+    ViewBudget budget;
+    double fog_distance{starting_fog};
+    std::size_t drawn_columns{};
+    int drawn_face_steps{};
     std::unordered_map<std::string, Text> labels;
     std::deque<std::string> label_order;
     int width{}, height{};
@@ -397,6 +425,9 @@ struct Renderer::Data {
             program = world_program();
             small = open_font(15);
             large = open_font(25);
+            extended_offsets = std::async(std::launch::async, [] {
+                return neighborhood(Frame{}, maximum_view_steps);
+            });
         } catch (...) {
             release();
             throw;
@@ -419,6 +450,17 @@ struct Renderer::Data {
             if (mesh.buffer) glDeleteBuffers(1, &mesh.buffer);
         }
         meshes.clear();
+        mesh_age.clear();
+        mesh_bytes = 0;
+    }
+
+    using MeshIterator = decltype(meshes)::iterator;
+    MeshIterator erase_mesh(MeshIterator it) {
+        const auto& mesh = it->second;
+        if (mesh.buffer) glDeleteBuffers(1, &mesh.buffer);
+        mesh_bytes -= mesh.bytes;
+        mesh_age.erase(mesh.age);
+        return meshes.erase(it);
     }
 
     void invalidate(World& world) {
@@ -430,66 +472,134 @@ struct Renderer::Data {
             for (auto it = meshes.begin(); it != meshes.end();) {
                 const auto& batch = it->second;
                 if (it->first.tile == *edited || std::ranges::find(batch.neighbors, *edited) != batch.neighbors.end()) {
-                    if (batch.buffer) glDeleteBuffers(1, &batch.buffer);
-                    it = meshes.erase(it);
+                    it = erase_mesh(it);
                 } else {
                     ++it;
                 }
             }
         }
         mesh_revision = world.revision();
-        view.next_column = 0;
     }
 
-    void upload(World& world, const NearbyTile& column) {
+    void upload(World& world, const Frame& frame) {
         std::array<Frame, 4> neighbors{};
-        for (int side = 0; side < 4; ++side) neighbors[side] = column.frame.across(side);
-        auto geometry = build_column(world, column.frame, neighbors, view.level);
+        for (int side = 0; side < 4; ++side) neighbors[side] = frame.across(side);
+        auto geometry = build_column(world, frame, neighbors, view.level);
         Batch mesh;
-        mesh.frame = column.frame;
-        mesh.touched = frame_number;
+        mesh.frame = frame;
         for (int side = 0; side < 4; ++side) mesh.neighbors[side] = std::move(neighbors[side].center);
         mesh.solids = static_cast<GLsizei>(geometry.solid.size());
         mesh.water = static_cast<GLsizei>(geometry.water.size());
         if (mesh.solids || mesh.water) {
             geometry.solid.insert(geometry.solid.end(), geometry.water.begin(), geometry.water.end());
+            const auto [min, max] = std::ranges::minmax_element(geometry.solid, {}, &Vert::height);
+            mesh.min_height = min->height;
+            mesh.max_height = max->height;
+            mesh.bytes = geometry.solid.size()*sizeof(Vert);
+        }
+        while (meshes.size() >= mesh_cache_limit || mesh_bytes+mesh.bytes > mesh_byte_limit) {
+            erase_mesh(meshes.find(mesh_age.front()));
+        }
+        if (mesh.bytes) {
             glGenBuffers(1, &mesh.buffer);
             glBindBuffer(GL_ARRAY_BUFFER, mesh.buffer);
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(geometry.solid.size()*sizeof(Vert)),
-                geometry.solid.data(), GL_STATIC_DRAW);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mesh.bytes), geometry.solid.data(), GL_STATIC_DRAW);
         }
-        if (meshes.size() >= mesh_cache_limit) {
-            const auto oldest = std::min_element(meshes.begin(), meshes.end(),
-                [](const auto& a, const auto& b) { return a.second.touched < b.second.touched; });
-            if (oldest->second.buffer) glDeleteBuffers(1, &oldest->second.buffer);
-            meshes.erase(oldest);
-        }
-        meshes.emplace(Block{column.frame.center, view.level}, std::move(mesh));
+        const Block key{frame.center, view.level};
+        mesh.age = mesh_age.insert(mesh_age.end(), key);
+        mesh_bytes += mesh.bytes;
+        meshes.emplace(key, std::move(mesh));
     }
 
-    void stream(Game& game) {
-        ++frame_number;
-        invalidate(game.world);
-        const auto* current = find_tile(view, game.player.tile);
-        const bool new_height = std::abs(game.player.feet.layer-view.level) > 10;
-        if (!current || current->steps > 1 || new_height) {
-            if (!current || new_height) {
-                view.level = slab_of(game.player.feet.layer)*slab_height+slab_height/2;
-            }
-            view.columns = neighborhood(game.player.tile, view_tiles);
-            view.next_column = 0;
+    const Frame& address(std::size_t index) {
+        auto& slot = view.addresses[index];
+        if (!slot) {
+            const auto& relative = offsets[index].frame;
+            slot = Frame{view.anchor.transform(relative.center), view.anchor.transform(relative.x),
+                view.anchor.transform(relative.z)};
+            view.indices.emplace(slot->center, index);
         }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+        return *slot;
+    }
+
+    void acquire(World& world, std::size_t index, int& built) {
+        const auto& frame = address(index);
+        const auto found = meshes.find({frame.center, view.level});
+        if (found == meshes.end()) {
+            upload(world, frame);
+            ++built;
+        } else {
+            mesh_age.splice(mesh_age.end(), mesh_age, found->second.age);
+        }
+    }
+
+    Matrix update_view(const Player& player) {
+        if (extended_offsets.valid() && extended_offsets.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            // Breadth-first layouts share a prefix, so cached indices remain valid.
+            offsets = extended_offsets.get();
+            view.addresses.resize(offsets.size());
+        }
+        auto* current = find_tile(view, player.tile);
+        const bool new_height = std::abs(player.feet.layer-view.level) > 10;
+        if (!current || new_height) {
+            if (view.tracking.empty() || new_height) {
+                view.level = slab_of(player.feet.layer)*slab_height+slab_height/2;
+            }
+            view.anchor = player.tile;
+            view.tracking = neighborhood(player.tile, 2);
+            view.addresses.clear();
+            view.addresses.resize(offsets.size());
+            view.indices.clear();
+            current = &view.tracking.front();
+        }
+        const auto tile_to_anchor = compose(current->local, orientation(player.tile, current->frame));
+        return inverse(compose(tile_to_anchor, player.view));
+    }
+
+    void stream(Game& game, const Matrix& observer, double eye, double aspect) {
+        invalidate(game.world);
+        const ViewCone cone(game.player.pitch, aspect, 1.13);
+        candidates.clear();
+        const double pixel_limit = std::asinh(height*edge_length/(.70*std::tan(half_vertical_fov)))/edge_length;
+        const bool extending = extended_offsets.valid();
+        const double requested = extending ? 4.25 : std::clamp(pixel_limit, 4.5, maximum_fog);
+        const double last_time = std::cosh((requested+.76)*edge_length);
+        for (std::size_t i = 0; i < offsets.size(); ++i) {
+            const auto point = transform_point(observer, center(offsets[i].local));
+            if (point[0] > last_time || !cone.intersects(point, -view_height-eye, view_height+1-eye)) continue;
+            candidates.push_back({i, point[0]});
+        }
+        std::ranges::sort(candidates, {}, &Candidate::time);
+
+        const auto capacity = budget.columns();
+        double boundary = last_time;
+        if (candidates.size() > capacity) {
+            boundary = candidates[capacity].time;
+            candidates.resize(capacity);
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
         int built = 0;
-        while (view.next_column < view.columns.size() && built < mesh_columns_per_frame) {
-            const auto& column = view.columns[view.next_column++];
-            if (meshes.contains({column.frame.center, view.level})) continue;
-            upload(game.world, column);
-            // Always give the player an immediate local floor. The rest of
-            // the horizon is optional work with both a time and count budget.
-            if (++built >= 7 && std::chrono::steady_clock::now() >= deadline) break;
+        // Always keep the player's tile and its immediate neighbors available
+        // during a turn or a change of anchor.
+        for (std::size_t i = 0; offsets[i].steps <= 1; ++i) acquire(game.world, i, built);
+        int resolved = 0;
+        for (const auto& candidate : candidates) {
+            const auto& slot = view.addresses[candidate.index];
+            if (slot && meshes.contains({slot->center, view.level})) continue;
+            if (built >= mesh_columns_per_frame || (resolved >= 7 && std::chrono::steady_clock::now() >= deadline)) {
+                boundary = std::min(boundary, candidate.time);
+                break;
+            }
+            acquire(game.world, candidate.index, built);
+            ++resolved;
         }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+        // Fade the neighboring tiles before the edge of either the prepared
+        // view or the frame's draw budget becomes visible.
+        const double covered = std::acosh(std::max(1.0, boundary))/edge_length-.64;
+        const double limit = std::clamp(covered, 1.8, requested);
+        fog_distance = std::min(limit, fog_distance+.13);
     }
 
     void text(std::string_view label, int x, int y, bool big = false, bool centered = false) {
@@ -546,30 +656,30 @@ struct Renderer::Data {
     }
 
     void world(Game& game, const std::optional<Hit>& hit) {
-        stream(game);
-        const auto* tile = find_tile(view, game.player.tile);
-        if (!tile) return;
-        const auto tile_to_anchor = compose(tile->local, orientation(game.player.tile, tile->frame));
-        const auto observer = inverse(compose(tile_to_anchor, game.player.view));
+        const auto observer = update_view(game.player);
+        const double aspect = static_cast<double>(width)/height;
+        const double eye = game.player.feet.relative_to(view.level)+eye_height;
+        stream(game, observer, eye, aspect);
+        const ViewCone cone(game.player.pitch, aspect);
+        drawn_columns = 0;
+        drawn_face_steps = 0;
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
         glDisable(GL_BLEND);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
-        constexpr double near = .035;
         constexpr double far = 11000.0;
-        const double half = near*std::tan(32.5*std::numbers::pi/180.0);
-        glFrustum(-half*width/height, half*width/height, -half, half, near, far);
+        const double half = near_plane*std::tan(half_vertical_fov);
+        glFrustum(-half*aspect, half*aspect, -half, half, near_plane, far);
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glRotated(-game.player.pitch*180.0/std::numbers::pi, 1, 0, 0);
 
         glUseProgram(program);
         const auto observer_location = glGetUniformLocation(program, "observer");
-        glUniform1f(glGetUniformLocation(program, "eye"), static_cast<float>(
-            game.player.feet.relative_to(view.level)+eye_height));
+        glUniform1f(glGetUniformLocation(program, "eye"), static_cast<float>(eye));
         glUniform1f(glGetUniformLocation(program, "edge"), static_cast<float>(edge_length));
-        glUniform2f(glGetUniformLocation(program, "fog_range"), fog_near, fog_far);
+        glUniform2f(glGetUniformLocation(program, "fog_range"), fog_distance*.70, fog_distance);
         glUniform3fv(glGetUniformLocation(program, "fog_color"), 1, sky.data());
         glUniform1i(glGetUniformLocation(program, "atlas"), 0);
         glBindTexture(GL_TEXTURE_2D, atlas);
@@ -594,16 +704,21 @@ struct Renderer::Data {
             Matrix local;
         };
         std::vector<WaterBatch> water_batches;
-        for (const auto& visible : view.columns) {
-            const auto found = meshes.find({visible.frame.center, view.level});
+        const double fog_time = std::cosh((fog_distance+.76)*edge_length);
+        for (const auto& candidate : candidates) {
+            if (candidate.time > fog_time) break;
+            const auto& frame = view.addresses[candidate.index];
+            if (!frame) continue;
+            const auto found = meshes.find({frame->center, view.level});
             if (found == meshes.end()) continue;
             auto& batch = found->second;
-            batch.touched = frame_number;
+            mesh_age.splice(mesh_age.end(), mesh_age, batch.age);
             if (!batch.buffer) continue;
-            auto local = compose(observer, visible.local);
-            if (batch.frame != visible.frame) {
-                local = compose(local, orientation(batch.frame, visible.frame));
-            }
+            auto local = compose(observer, offsets[candidate.index].local);
+            if (!cone.intersects(center(local), batch.min_height-eye, batch.max_height-eye)) continue;
+            if (batch.frame != *frame) local = compose(local, orientation(batch.frame, *frame));
+            ++drawn_columns;
+            drawn_face_steps = std::max(drawn_face_steps, offsets[candidate.index].steps);
             if (batch.solids) draw_batch(batch, local, false);
             if (batch.water) water_batches.push_back({&batch, local});
         }
@@ -625,12 +740,12 @@ struct Renderer::Data {
         glDisable(GL_TEXTURE_2D);
 
         if (hit && !game.inventory_open) {
-            if (const auto* selected = find_tile(view, hit->tile)) {
+            if (const auto selected = view.indices.find(hit->tile.center); selected != view.indices.end()) {
                 const bool water = hit->material == Material::water;
                 const double lower = static_cast<double>(hit->layer-view.level)
                     - game.player.feet.relative_to(view.level)-eye_height;
                 const double upper = lower+(water ? .84 : 1);
-                const auto model = compose(observer, selected->local);
+                const auto model = compose(observer, offsets[selected->second].local);
                 constexpr std::array endpoints{std::array{0.0, 0.0}, std::array{1.0, 0.0},
                     std::array{1.0, 1.0}, std::array{0.0, 1.0}};
                 const auto point = [&](double u, double v, double y) {
@@ -705,8 +820,9 @@ struct Renderer::Data {
             if (input.diagnostics) {
                 const std::string details = "Y " + std::to_string(game.player.feet.layer)
                     + "    Chunks " + std::to_string(game.world.resident_chunks())
-                    + "    FPS " + std::to_string(static_cast<unsigned>(input.fps));
-                fill({19, input.show_help ? 101 : 19, 284, 28}, .10F, .17F, .15F, .84F);
+                    + "    FPS " + std::to_string(static_cast<unsigned>(input.fps))
+                    + "    View " + std::to_string(static_cast<int>(fog_distance*10)/10.0).substr(0, 3);
+                fill({19, input.show_help ? 101 : 19, 336, 28}, .10F, .17F, .15F, .84F);
                 text(details, 29, input.show_help ? 106 : 24);
             }
             if (target && input.show_help) text(material_name(target->material), mid_x, mid_y+28, false, true);
@@ -756,6 +872,14 @@ Renderer::Renderer(SDL_Window* w, const std::filesystem::path& assets)
     : data_(std::make_unique<Data>(w, assets)) {}
 
 Renderer::~Renderer() = default;
+
+void Renderer::observe_frame(double seconds) {
+    data_->budget.observe(seconds);
+}
+
+RenderStats Renderer::stats() const {
+    return {data_->fog_distance, data_->drawn_columns, data_->drawn_face_steps};
+}
 
 void Renderer::draw(Game& game, const std::optional<Hit>& target, const InputView& input) {
     auto& renderer = *data_;

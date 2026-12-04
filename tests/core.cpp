@@ -1,4 +1,5 @@
 #include "save.hpp"
+#include "render_distance.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -57,6 +58,50 @@ void topology() {
     const auto map = neighborhood(root, 5);
     const auto unique = std::ranges::count_if(map, [&](const auto& n) { return n.frame.center == root.center; });
     check(unique == 1 && map.size() > 70 && map.size() < 300, "Local streaming graph is deduplicated");
+}
+
+void render_distance() {
+    ViewBudget budget;
+    const auto initial = budget.columns();
+    for (int frame = 0; frame < 44; ++frame) budget.observe(.011);
+    check(budget.columns() == initial, "Distance ignores isolated fast frames");
+    budget.observe(.011);
+    check(budget.columns() > initial, "Sustained fast rendering extends the view");
+    const auto extended = budget.columns();
+    for (int frame = 0; frame < 2; ++frame) budget.observe(.032);
+    check(budget.columns() == extended, "A brief timing spike keeps the view stable");
+    budget.observe(.032);
+    check(budget.columns() < extended, "A slow frame streak promptly reduces distance");
+
+    const auto ahead = transform_point(boost(0, 6), {1, 0, 0});
+    const auto behind = transform_point(boost(0, -6), {1, 0, 0});
+    const auto side = transform_point(boost(6, 0), {1, 0, 0});
+    const ViewCone cone(0, 1.6);
+    check(cone.intersects(ahead, -2, 1), "A distant column in front stays visible");
+    check(!cone.intersects(behind, -2, 1), "A column behind the player is culled");
+    check(!cone.intersects(side, -2, 1), "A column outside the horizontal field of view is culled");
+    const ViewCone almost_down(-1.48, 1.6);
+    check(almost_down.intersects({1, 0, 0}, -2, -1), "Looking down retains the floor under the player");
+
+    const double slope = std::tan(half_vertical_fov);
+    for (const auto& tile : neighborhood(Frame{}, 4)) {
+        const auto center = transform_point(tile.local, {1, 0, 0});
+        for (const double pitch : {-1.5, -.6, 0.0, .7, 1.5}) {
+            const ViewCone tilted(pitch, 1.6);
+            for (const auto& uv : {std::array{0.0, 0.0}, std::array{1.0, 0.0},
+                std::array{1.0, 1.0}, std::array{0.0, 1.0}}) {
+                const auto point = transform_point(tile.local, square_point(uv[0], uv[1]));
+                for (const double h : {-2.0, 1.0}) {
+                    const double depth = std::cos(pitch)*point[2]/edge_length + std::sin(pitch)*h;
+                    const double up = std::cos(pitch)*h - std::sin(pitch)*point[2]/edge_length;
+                    const double side = point[1]/edge_length;
+                    if (depth > near_plane && std::abs(up) < slope*depth && std::abs(side) < 1.6*slope*depth) {
+                        check(tilted.intersects(center, -2, 1), "A tile with a visible corner is never culled");
+                    }
+                }
+            }
+        }
+    }
 }
 
 void world() {
@@ -257,6 +302,7 @@ void saves() {
 int main() {
     try {
         topology();
+        render_distance();
         world();
         crafting();
         play();

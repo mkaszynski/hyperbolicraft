@@ -24,6 +24,12 @@ struct SlotHit {
     int index{};
 };
 
+struct RenderStats {
+    double distance{};
+    std::size_t columns{};
+    int face_steps{};
+};
+
 class Renderer {
 public:
     Renderer(SDL_Window* window, const std::filesystem::path& assets);
@@ -32,6 +38,8 @@ public:
     Renderer& operator=(const Renderer&) = delete;
 
     void draw(Game& game, const std::optional<Hit>& target, const InputView& input);
+    void observe_frame(double seconds);
+    RenderStats stats() const;
     SlotHit slot_at(const Inventory& inventory, int x, int y) const;
     void screenshot(const std::filesystem::path& path) const;
     bool center_has_sky() const;

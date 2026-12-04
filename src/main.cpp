@@ -240,9 +240,49 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     if (renderer.center_has_sky()) throw std::runtime_error("The ground did not render on the first frame");
     std::cout << "First local floor: " << Seconds(Clock::now()-first_frame).count() << " s.\n";
     game.player.pitch = original_pitch;
-    for (int frame = 0; frame < 20; ++frame) renderer.draw(game, game.target(), controls.view);
+    for (int frame = 0; frame < 360; ++frame) {
+        renderer.draw(game, game.target(), controls.view);
+        SDL_GL_SwapWindow(window);
+        // Check the full view independent of software-rendering load on CI.
+        // The timed moving pass below uses the actual presentation times.
+        renderer.observe_frame(1.0/60);
+    }
+    const auto settled = renderer.stats();
+    if (settled.distance <= 4.8 || settled.face_steps <= 5 || settled.columns < 150) {
+        throw std::runtime_error("The extended view did not load");
+    }
+    std::cout << "Extended view: " << settled.distance << " blocks with " << settled.columns
+        << " drawn columns at up to " << settled.face_steps << " face crossings.\n";
+    renderer.draw(game, game.target(), controls.view);
     renderer.screenshot(config.smoke/"terrain.png");
     SDL_GL_SwapWindow(window);
+
+    for (int frame = 0; frame < 90; ++frame) {
+        const auto start = Clock::now();
+        renderer.draw(game, game.target(), controls.view);
+        SDL_GL_SwapWindow(window);
+        renderer.observe_frame(Seconds(Clock::now()-start).count());
+    }
+    const auto standing = game.player;
+    std::vector<double> turning_times;
+    std::vector<double> turning_distances;
+    for (int frame = 0; frame < 140; ++frame) {
+        const auto start = Clock::now();
+        game.look(.017, 0);
+        game.tick({.45, 1}, 1.0/120);
+        renderer.draw(game, game.target(), controls.view);
+        SDL_GL_SwapWindow(window);
+        const auto elapsed = Seconds(Clock::now()-start).count();
+        renderer.observe_frame(elapsed);
+        turning_times.push_back(1000*elapsed);
+        turning_distances.push_back(renderer.stats().distance);
+    }
+    std::ranges::sort(turning_times);
+    std::ranges::sort(turning_distances);
+    std::cout << "Turning and walking: p95 " << turning_times[132] << " ms, median distance "
+        << turning_distances[70] << " blocks.\n";
+    game.player = standing;
+    renderer.draw(game, game.target(), controls.view);
 
     game.inventory.add({Material::wood, 2});
     game.inventory.add({Material::stone, 16});
@@ -254,17 +294,18 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     SDL_PushEvent(&event);
     events(game, window, renderer, controls);
     if (!game.inventory_open) throw std::runtime_error("Inventory key did not open crafting");
+    int logical_width{}, logical_height{}, width{}, height{};
+    SDL_GetWindowSize(window, &logical_width, &logical_height);
+    SDL_GL_GetDrawableSize(window, &width, &height);
     const auto click = [&](int x, int y) {
         SDL_Event mouse{};
         mouse.type = SDL_MOUSEBUTTONDOWN;
         mouse.button.button = SDL_BUTTON_LEFT;
-        mouse.button.x = x;
-        mouse.button.y = y;
+        mouse.button.x = x*logical_width/width;
+        mouse.button.y = y*logical_height/height;
         SDL_PushEvent(&mouse);
         events(game, window, renderer, controls);
     };
-    int width{}, height{};
-    SDL_GetWindowSize(window, &width, &height);
     const int left = (width-505)/2;
     const int top = (height-446)/2;
     click(left+50, top+390);
@@ -311,16 +352,24 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     if (renderer.center_has_sky()) throw std::runtime_error("Visible gap in the flat tiled floor");
     renderer.screenshot(config.smoke/"tiling.png");
     const auto started = Clock::now();
+    std::vector<double> timings;
+    timings.reserve(110);
     for (int frame = 0; frame < 110; ++frame) {
+        const auto start = Clock::now();
         game.tick({0, 1}, 1.0/120);
         renderer.draw(game, std::nullopt, controls.view);
         SDL_GL_SwapWindow(window);
+        const auto elapsed = Seconds(Clock::now()-start).count();
+        timings.push_back(1000*elapsed);
+        renderer.observe_frame(elapsed);
     }
     renderer.draw(game, std::nullopt, controls.view);
     if (game.player.tile.center == first.center || game.player.feet.layer != floor+1
         || renderer.center_has_sky()) throw std::runtime_error("Floor disappeared during streamed travel");
     std::cout << "Rendered terrain and exercised crafting, targeting, mining, placement, reload, and tiled-floor travel.\n";
-    std::cout << "Software-rendered traversal: " << Seconds(Clock::now()-started).count() << " s for 110 frames.\n";
+    std::ranges::sort(timings);
+    std::cout << "Rendered traversal: " << Seconds(Clock::now()-started).count()
+        << " s for 110 frames, p95 " << timings[104] << " ms.\n";
 }
 
 void play(const Options& config, SDL_Window* window, Renderer& renderer) {
@@ -364,6 +413,7 @@ void play(const Options& config, SDL_Window* window, Renderer& renderer) {
         mine(game, controls, target, elapsed);
         renderer.draw(game, target, controls.view);
         SDL_GL_SwapWindow(window);
+        renderer.observe_frame(Seconds(Clock::now()-now).count());
         if (now-autosave > std::chrono::seconds(20)) {
             save_game(config.save, game);
             autosave = now;
@@ -379,6 +429,12 @@ void play(const Options& config, SDL_Window* window, Renderer& renderer) {
 int main(int argc, char** argv) {
     try {
         const auto config = hc::options(argc, argv);
+        if (!config.smoke.empty()) {
+            const auto* isolated = std::getenv("HYPERBOLICRAFT_HEADLESS_SMOKE");
+            if (!isolated || std::string_view(isolated) != "1") {
+                throw std::runtime_error("Run graphical checks with scripts/smoke-headless.sh");
+            }
+        }
         hc::Desktop desktop;
         if (!desktop.init(!config.smoke.empty())) throw std::runtime_error(SDL_GetError());
         hc::Renderer renderer(desktop.window.get(), hc::assets());

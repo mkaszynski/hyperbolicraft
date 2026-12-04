@@ -43,7 +43,9 @@ The world is the product of the regular `{4,5}` square tiling and ordinary verti
 
 Each tile chooses a parent among its four neighbors using exact distance ordering toward the origin and an address-based tie-break. A new chunk landmark occurs every three parent levels. Its columns are at most two parent edges from it. Pairing a landmark with a signed 16-layer slab gives one connected, bounded-size chunk. Generated columns fill on demand, the chunk cache uses least-recently-used eviction, and saves keep sparse edits independently of that cache. The vertical axis uses signed 64-bit layers with a separate fractional offset for continuous movement.
 
-The camera uses a short, fogged neighborhood of five horizontal face crossings. Meshes appear from the nearest columns outward and are cached across changes in the viewing frame. Edits invalidate the changed column and its face neighbors. Under the display mapping, a small lateral span at range \(r\) shrinks approximately as \(1/\sinh r\). Vertical spans receive the same distance-dependent shrinkage in the center of the view. Picking inverts that mapping and crosses exact tile faces and vertical layers in order.
+The camera starts rendering nearby columns immediately and extends its view toward a limit of ten horizontal face crossings. It prioritizes visible geometry by distance, limits uploads and mesh memory, and adjusts the number of drawn columns based on recent frame times. Fog blends into the prepared horizon during movement and turns. F3 shows the active distance. Cached meshes are reused across changes in the viewing frame. Edits invalidate the changed column and its face neighbors.
+
+Under the display mapping, a small lateral span at range \(r\) shrinks approximately as \(1/\sinh r\). Vertical spans receive the same distance-dependent shrinkage in the center of the view. Picking inverts that mapping and crosses exact tile faces and vertical layers in order.
 
 Horizontal wall contacts remove the component of movement that enters the block, so the player can slide along a wall even while moving diagonally toward it. Vertical movement uses Hypercraft's gravity of 36 blocks per second squared and a 1.5-block jump.
 
@@ -57,9 +59,8 @@ Earlier saves use the flat base terrain when opened. Existing block edits and in
 
 ## Native smoke test
 
-With Xvfb and Mesa installed, the following exercises the real SDL and OpenGL application, including crafting clicks, mining, placement, and a save/reload.
+With Xvfb and Mesa installed, this check exercises SDL and OpenGL on a private software-rendered display, including turning, streaming, crafting, mining, placement, and a save/reload.
 
 ```sh
-LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=x11 xvfb-run -a \
-  ./build-release/hyperbolicraft --smoke screenshots/validation
+./scripts/smoke-headless.sh ./build-release/hyperbolicraft screenshots/validation
 ```
