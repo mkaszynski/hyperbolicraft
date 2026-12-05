@@ -2,9 +2,13 @@
 #include "render_distance.hpp"
 
 #define GL_GLEXT_PROTOTYPES
+#ifdef __EMSCRIPTEN__
+#include <GLES2/gl2.h>
+#else
 #include <SDL_opengl.h>
-#include <SDL_ttf.h>
 #include <fontconfig/fontconfig.h>
+#endif
+#include <SDL_ttf.h>
 #include <png.h>
 
 #include <algorithm>
@@ -13,7 +17,9 @@
 #include <cstddef>
 #include <cstdlib>
 #include <deque>
+#ifndef __EMSCRIPTEN__
 #include <future>
+#endif
 #include <limits>
 #include <list>
 #include <numbers>
@@ -30,7 +36,11 @@ constexpr int atlas_height = 18;
 constexpr int atlas_stride = 18;
 constexpr int tile_pixels = 16;
 constexpr int initial_view_steps = 5;
+#ifdef __EMSCRIPTEN__
+constexpr int maximum_view_steps = 9;
+#else
 constexpr int maximum_view_steps = 10;
+#endif
 constexpr int mesh_columns_per_frame = 96;
 constexpr std::size_t mesh_cache_limit = 6500;
 constexpr std::size_t mesh_byte_limit = 64 * 1024 * 1024;
@@ -76,11 +86,35 @@ Layout layout(int width, int height, Station station) {
     return result;
 }
 
+Rect hotbar_cell(int width, int height, int index) {
+    constexpr int box = 47, gap = 3;
+    const int start = (width-(box+gap)*9+gap)/2;
+    return {start+index*(box+gap), height-64, box, box};
+}
+
 struct Vert {
     float time, x, z, height;
     float u, v;
     float red, green, blue, alpha;
 };
+
+struct ScreenVertex {
+    float x, y, z, u, v;
+};
+
+using Projection = std::array<float, 16>;
+
+Projection perspective(double aspect, double pitch) {
+    const double focal = 1/std::tan(half_vertical_fov);
+    const double c = std::cos(pitch);
+    const double s = std::sin(pitch);
+    const double a = -(far_plane+near_plane)/(far_plane-near_plane);
+    const double b = -2*far_plane*near_plane/(far_plane-near_plane);
+    return {static_cast<float>(focal/aspect), 0, 0, 0,
+        0, static_cast<float>(focal*c), static_cast<float>(-a*s), static_cast<float>(s),
+        0, static_cast<float>(focal*s), static_cast<float>(a*c), static_cast<float>(-c),
+        0, 0, static_cast<float>(b), 0};
+}
 
 struct View {
     Frame anchor;
@@ -292,7 +326,13 @@ GLuint load_atlas(const std::filesystem::path& folder) {
 
 GLuint compile_shader(GLenum type, const char* source) {
     const auto shader = glCreateShader(type);
-    glShaderSource(shader, 1, &source, nullptr);
+#ifdef __EMSCRIPTEN__
+    const char* preamble = "#version 100\nprecision highp float;\n";
+#else
+    const char* preamble = "#version 120\n";
+#endif
+    const char* sources[]{preamble, source};
+    glShaderSource(shader, 2, sources, nullptr);
     glCompileShader(shader);
     GLint good;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &good);
@@ -303,28 +343,54 @@ GLuint compile_shader(GLenum type, const char* source) {
     throw std::runtime_error("OpenGL shader failed: " + std::string(log.data()));
 }
 
+GLuint link_program(const char* vertex_source, const char* fragment_source) {
+    const auto vertex_shader = compile_shader(GL_VERTEX_SHADER, vertex_source);
+    const auto fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fragment_source);
+    const auto program = glCreateProgram();
+    glAttachShader(program, vertex_shader);
+    glAttachShader(program, fragment_shader);
+    glBindAttribLocation(program, 0, "vertex");
+    glBindAttribLocation(program, 1, "tex_coord");
+    glBindAttribLocation(program, 2, "color");
+    glLinkProgram(program);
+    glDeleteShader(vertex_shader);
+    glDeleteShader(fragment_shader);
+    GLint good;
+    glGetProgramiv(program, GL_LINK_STATUS, &good);
+    if (!good) {
+        std::array<char, 2048> log{};
+        glGetProgramInfoLog(program, static_cast<GLsizei>(log.size()), nullptr, log.data());
+        glDeleteProgram(program);
+        throw std::runtime_error("Cannot link the renderer: " + std::string(log.data()));
+    }
+    return program;
+}
+
 GLuint world_program() {
-    constexpr const char* vertex_source = R"shader(#version 120
+    return link_program(R"shader(
 uniform mat3 observer;
+uniform mat4 projection;
 uniform float eye;
 uniform float edge;
 uniform float projection_pivot;
+attribute vec4 vertex;
+attribute vec2 tex_coord;
+attribute vec4 color;
 varying vec2 uv;
 varying vec4 tint;
 varying vec3 radial;
 void main() {
-    vec3 position = observer * gl_Vertex.xyz;
-    float height = gl_Vertex.w - eye;
+    vec3 position = observer * vertex.xyz;
+    float height = vertex.w - eye;
     float scale = 2.0 / (1.0 + position.x);
     vec3 view = vec3(scale * position.y / edge, scale * (height + projection_pivot) - projection_pivot,
         -scale * position.z / edge);
-    gl_Position = gl_ModelViewProjectionMatrix * vec4(view, 1.0);
-    uv = gl_MultiTexCoord0.xy;
-    tint = gl_Color;
+    gl_Position = projection * vec4(view, 1.0);
+    uv = tex_coord;
+    tint = color;
     radial = vec3(position.yz, height);
 }
-)shader";
-    constexpr const char* fragment_source = R"shader(#version 120
+)shader", R"shader(
 uniform sampler2D atlas;
 uniform float edge;
 uniform vec2 fog_range;
@@ -340,40 +406,32 @@ void main() {
     float fog = smoothstep(fog_range.x, fog_range.y, distance);
     gl_FragColor = vec4(mix(color.rgb, fog_color, fog), mix(color.a, 1.0, fog));
 }
-)shader";
-    const auto vertex_shader = compile_shader(GL_VERTEX_SHADER, vertex_source);
-    const auto fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fragment_source);
-    const auto program = glCreateProgram();
-    glAttachShader(program, vertex_shader);
-    glAttachShader(program, fragment_shader);
-    glLinkProgram(program);
-    glDeleteShader(vertex_shader);
-    glDeleteShader(fragment_shader);
-    GLint good;
-    glGetProgramiv(program, GL_LINK_STATUS, &good);
-    if (!good) {
-        glDeleteProgram(program);
-        throw std::runtime_error("Cannot link the OpenGL world renderer");
-    }
-    return program;
+)shader");
 }
 
-void textured_rect(Rect rect, float min_u, float min_v, float max_u, float max_v) {
-    glBegin(GL_QUADS);
-    glTexCoord2f(min_u, min_v); glVertex2i(rect.x, rect.y);
-    glTexCoord2f(max_u, min_v); glVertex2i(rect.x+rect.w, rect.y);
-    glTexCoord2f(max_u, max_v); glVertex2i(rect.x+rect.w, rect.y+rect.h);
-    glTexCoord2f(min_u, max_v); glVertex2i(rect.x, rect.y+rect.h);
-    glEnd();
+GLuint screen_program() {
+    return link_program(R"shader(
+uniform mat4 projection;
+attribute vec3 vertex;
+attribute vec2 tex_coord;
+varying vec2 uv;
+void main() {
+    gl_Position = projection * vec4(vertex, 1.0);
+    uv = tex_coord;
 }
-
-void fill(Rect rect, float r, float g, float b, float a = 1) {
-    glDisable(GL_TEXTURE_2D);
-    glColor4f(r, g, b, a);
-    textured_rect(rect, 0, 0, 0, 0);
+)shader", R"shader(
+uniform sampler2D image;
+uniform vec4 tint;
+varying vec2 uv;
+void main() { gl_FragColor = texture2D(image, uv) * tint; }
+)shader");
 }
 
 TTF_Font* open_font(int size) {
+#ifdef __EMSCRIPTEN__
+    if (auto* font = TTF_OpenFont("/assets/DejaVuSans.ttf", size)) return font;
+    throw std::runtime_error("Cannot open the bundled browser font");
+#else
     if (const auto* path = std::getenv("HYPERBOLICRAFT_FONT"); path && *path) {
         if (auto* font = TTF_OpenFont(path, size)) return font;
         throw std::runtime_error("Cannot open HYPERBOLICRAFT_FONT: " + std::string(TTF_GetError()));
@@ -392,6 +450,7 @@ TTF_Font* open_font(int size) {
         }
     }
     throw std::runtime_error("No usable desktop font was found. Install DejaVu Sans or set HYPERBOLICRAFT_FONT.");
+#endif
 }
 
 }  // namespace
@@ -407,9 +466,17 @@ struct Renderer::Data {
     TTF_Font* large{};
     GLuint atlas{};
     GLuint program{};
+    GLuint screen{};
+    GLuint screen_buffer{};
+    GLuint white{};
+    GLint screen_projection{}, screen_tint{};
     View view;
-    std::vector<NearbyTile> offsets{neighborhood(Frame{}, initial_view_steps)};
+#ifdef __EMSCRIPTEN__
+    Neighborhood browser_offsets{Frame{}};
+#else
+    std::vector<NearbyTile> native_offsets{neighborhood(Frame{}, initial_view_steps)};
     std::future<std::vector<NearbyTile>> extended_offsets;
+#endif
     std::vector<Candidate> candidates;
     std::unordered_map<Block, Batch, BlockHash> meshes;
     MeshOrder mesh_age;
@@ -422,16 +489,27 @@ struct Renderer::Data {
     std::unordered_map<std::string, Text> labels;
     std::deque<std::string> label_order;
     int width{}, height{};
+    int hud_width{}, hud_height{};
 
     explicit Data(SDL_Window* sdl, const std::filesystem::path& assets) : window(sdl) {
         try {
             atlas = load_atlas(assets);
             program = world_program();
+            screen = screen_program();
+            screen_projection = glGetUniformLocation(screen, "projection");
+            screen_tint = glGetUniformLocation(screen, "tint");
+            glGenBuffers(1, &screen_buffer);
+            constexpr std::array<std::uint8_t, 4> opaque_white{255, 255, 255, 255};
+            white = upload_texture(1, 1, opaque_white.data(), false);
             small = open_font(15);
             large = open_font(25);
+#ifdef __EMSCRIPTEN__
+            browser_offsets.advance(initial_view_steps, 1024);
+#else
             extended_offsets = std::async(std::launch::async, [] {
                 return neighborhood(Frame{}, maximum_view_steps);
             });
+#endif
         } catch (...) {
             release();
             throw;
@@ -440,12 +518,31 @@ struct Renderer::Data {
 
     ~Data() { release(); }
 
+    const std::vector<NearbyTile>& offsets() const {
+#ifdef __EMSCRIPTEN__
+        return browser_offsets.tiles();
+#else
+        return native_offsets;
+#endif
+    }
+
+    bool extending_view() const {
+#ifdef __EMSCRIPTEN__
+        return !browser_offsets.ready(maximum_view_steps);
+#else
+        return extended_offsets.valid();
+#endif
+    }
+
     void release() {
         for (const auto& [key, value] : labels) glDeleteTextures(1, &value.texture);
         if (small) TTF_CloseFont(small);
         if (large) TTF_CloseFont(large);
         clear_meshes();
         if (atlas) glDeleteTextures(1, &atlas);
+        if (white) glDeleteTextures(1, &white);
+        if (screen_buffer) glDeleteBuffers(1, &screen_buffer);
+        if (screen) glDeleteProgram(screen);
         if (program) glDeleteProgram(program);
     }
 
@@ -518,7 +615,7 @@ struct Renderer::Data {
     const Frame& address(std::size_t index) {
         auto& slot = view.addresses[index];
         if (!slot) {
-            const auto& relative = offsets[index].frame;
+            const auto& relative = offsets()[index].frame;
             slot = Frame{view.anchor.transform(relative.center), view.anchor.transform(relative.x),
                 view.anchor.transform(relative.z)};
             view.indices.emplace(slot->center, index);
@@ -538,11 +635,15 @@ struct Renderer::Data {
     }
 
     Matrix update_view(const Player& player) {
+#ifdef __EMSCRIPTEN__
+        if (extending_view()) browser_offsets.advance(maximum_view_steps, 64);
+#else
         if (extended_offsets.valid() && extended_offsets.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             // Breadth-first layouts share a prefix, so cached indices remain valid.
-            offsets = extended_offsets.get();
-            view.addresses.resize(offsets.size());
+            native_offsets = extended_offsets.get();
         }
+#endif
+        view.addresses.resize(offsets().size());
         auto* current = find_tile(view, player.tile);
         const bool new_height = std::abs(player.feet.layer-view.level) > 10;
         if (!current || new_height) {
@@ -552,7 +653,7 @@ struct Renderer::Data {
             view.anchor = player.tile;
             view.tracking = neighborhood(player.tile, 2);
             view.addresses.clear();
-            view.addresses.resize(offsets.size());
+            view.addresses.resize(offsets().size());
             view.indices.clear();
             current = &view.tracking.front();
         }
@@ -565,11 +666,12 @@ struct Renderer::Data {
         const ViewCone cone(game.player.pitch, aspect, 1.13);
         candidates.clear();
         const double pixel_limit = std::asinh(height*edge_length/(.70*std::tan(half_vertical_fov)))/edge_length;
-        const bool extending = extended_offsets.valid();
+        const bool extending = extending_view();
         const double requested = extending ? 4.25 : std::clamp(pixel_limit, 4.5, maximum_fog);
         const double last_time = std::cosh((requested+.76)*edge_length);
-        for (std::size_t i = 0; i < offsets.size(); ++i) {
-            const auto point = transform_point(observer, center(offsets[i].local));
+        const auto& tiles = offsets();
+        for (std::size_t i = 0; i < tiles.size(); ++i) {
+            const auto point = transform_point(observer, center(tiles[i].local));
             if (point[0] > last_time || !cone.intersects(point, -view_height-eye, view_height+1-eye)) continue;
             candidates.push_back({i, point[0]});
         }
@@ -585,7 +687,7 @@ struct Renderer::Data {
         int built = 0;
         // Always keep the player's tile and its immediate neighbors available
         // during a turn or a change of anchor.
-        for (std::size_t i = 0; offsets[i].steps <= 1; ++i) acquire(game.world, i, built);
+        for (std::size_t i = 0; tiles[i].steps <= 1; ++i) acquire(game.world, i, built);
         int resolved = 0;
         for (const auto& candidate : candidates) {
             const auto& slot = view.addresses[candidate.index];
@@ -606,6 +708,32 @@ struct Renderer::Data {
         fog_distance = std::min(limit, fog_distance+.13);
     }
 
+    void begin_screen(const Projection& projection) {
+        glUseProgram(screen);
+        glUniformMatrix4fv(screen_projection, 1, GL_FALSE, projection.data());
+        glBindBuffer(GL_ARRAY_BUFFER, screen_buffer);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(ScreenVertex), nullptr);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(ScreenVertex), reinterpret_cast<const void*>(offsetof(ScreenVertex, u)));
+    }
+
+    void textured_rect(Rect rect, GLuint texture, float min_u, float min_v, float max_u, float max_v,
+        float r = 1, float g = 1, float b = 1, float a = 1) {
+        const auto x = static_cast<float>(rect.x), y = static_cast<float>(rect.y);
+        const auto right = static_cast<float>(rect.x+rect.w), bottom = static_cast<float>(rect.y+rect.h);
+        const std::array<ScreenVertex, 6> quad{{{x,y,0,min_u,min_v}, {right,y,0,max_u,min_v},
+            {right,bottom,0,max_u,max_v}, {x,y,0,min_u,min_v}, {right,bottom,0,max_u,max_v}, {x,bottom,0,min_u,max_v}}};
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glUniform4f(screen_tint, r, g, b, a);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad.data(), GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(quad.size()));
+    }
+
+    void fill(Rect rect, float r, float g, float b, float a = 1) {
+        textured_rect(rect, white, 0, 0, 0, 0, r, g, b, a);
+    }
+
     void text(std::string_view label, int x, int y, bool big = false, bool centered = false) {
         if (label.empty()) return;
         auto key = std::string(big ? "B" : "S") + std::string(label);
@@ -616,6 +744,7 @@ struct Renderer::Data {
             if (!raw) return;
             auto* surface = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_RGBA32, 0);
             SDL_FreeSurface(raw);
+            if (!surface) return;
             if (!surface) return;
             const Text value{upload_texture(surface->w, surface->h, surface->pixels, true),
                 surface->w, surface->h};
@@ -630,10 +759,7 @@ struct Renderer::Data {
             found = labels.emplace(std::move(key), value).first;
         }
         const auto& value = found->second;
-        glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, value.texture);
-        glColor4f(1, 1, 1, 1);
-        textured_rect({centered ? x-value.width/2 : x, y, value.width, value.height}, 0, 0, 1, 1);
+        textured_rect({centered ? x-value.width/2 : x, y, value.width, value.height}, value.texture, 0, 0, 1, 1);
     }
 
     void icon(Stack stack, Rect rect) {
@@ -641,10 +767,7 @@ struct Renderer::Data {
         const auto lo = tex_coords(stack.item, 0, 0);
         const auto hi = tex_coords(stack.item, 1, 1);
         const int size = std::min(rect.w, rect.h)-8;
-        glEnable(GL_TEXTURE_2D);
-        glBindTexture(GL_TEXTURE_2D, atlas);
-        glColor4f(1, 1, 1, 1);
-        textured_rect({rect.x+(rect.w-size)/2, rect.y+(rect.h-size)/2, size, size}, lo[0], lo[1], hi[0], hi[1]);
+        textured_rect({rect.x+(rect.w-size)/2, rect.y+(rect.h-size)/2, size, size}, atlas, lo[0], lo[1], hi[0], hi[1]);
         if (stack.count > 1) text(std::to_string(stack.count), rect.x+rect.w-19, rect.y+rect.h-18);
         if (const int limit = durability(stack.item); limit && stack.wear) {
             const int remaining = (rect.w-8)*(limit-stack.wear)/limit;
@@ -670,16 +793,11 @@ struct Renderer::Data {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
         glDisable(GL_BLEND);
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        const double half = near_plane*std::tan(half_vertical_fov);
-        glFrustum(-half*aspect, half*aspect, -half, half, near_plane, far_plane);
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
-        glRotated(-game.player.pitch*180.0/std::numbers::pi, 1, 0, 0);
+        const auto projection = perspective(aspect, game.player.pitch);
 
         glUseProgram(program);
         const auto observer_location = glGetUniformLocation(program, "observer");
+        glUniformMatrix4fv(glGetUniformLocation(program, "projection"), 1, GL_FALSE, projection.data());
         glUniform1f(glGetUniformLocation(program, "eye"), static_cast<float>(eye));
         glUniform1f(glGetUniformLocation(program, "edge"), static_cast<float>(edge_length));
         glUniform1f(glGetUniformLocation(program, "projection_pivot"), static_cast<float>(projection_pivot));
@@ -687,9 +805,7 @@ struct Renderer::Data {
         glUniform3fv(glGetUniformLocation(program, "fog_color"), 1, sky.data());
         glUniform1i(glGetUniformLocation(program, "atlas"), 0);
         glBindTexture(GL_TEXTURE_2D, atlas);
-        glEnableClientState(GL_VERTEX_ARRAY);
-        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-        glEnableClientState(GL_COLOR_ARRAY);
+        for (GLuint attribute = 0; attribute < 3; ++attribute) glEnableVertexAttribArray(attribute);
 
         const auto draw_batch = [&](const Batch& batch, const Matrix& local, bool water) {
             std::array<float, 9> uniform{};
@@ -698,9 +814,9 @@ struct Renderer::Data {
             }
             glUniformMatrix3fv(observer_location, 1, GL_FALSE, uniform.data());
             glBindBuffer(GL_ARRAY_BUFFER, batch.buffer);
-            glVertexPointer(4, GL_FLOAT, sizeof(Vert), nullptr);
-            glTexCoordPointer(2, GL_FLOAT, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, u)));
-            glColorPointer(4, GL_FLOAT, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, red)));
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(Vert), nullptr);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, u)));
+            glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, red)));
             glDrawArrays(GL_TRIANGLES, water ? batch.solids : 0, water ? batch.water : batch.solids);
         };
         struct WaterBatch {
@@ -718,11 +834,11 @@ struct Renderer::Data {
             auto& batch = found->second;
             mesh_age.splice(mesh_age.end(), mesh_age, batch.age);
             if (!batch.buffer) continue;
-            auto local = compose(observer, offsets[candidate.index].local);
+            auto local = compose(observer, offsets()[candidate.index].local);
             if (!cone.intersects(center(local), batch.min_height-eye, batch.max_height-eye)) continue;
             if (batch.frame != *frame) local = compose(local, orientation(batch.frame, *frame));
             ++drawn_columns;
-            drawn_face_steps = std::max(drawn_face_steps, offsets[candidate.index].steps);
+            drawn_face_steps = std::max(drawn_face_steps, offsets()[candidate.index].steps);
             if (batch.solids) draw_batch(batch, local, false);
             if (batch.water) water_batches.push_back({&batch, local});
         }
@@ -736,12 +852,7 @@ struct Renderer::Data {
             glDepthMask(GL_TRUE);
             glDisable(GL_BLEND);
         }
-        glDisableClientState(GL_VERTEX_ARRAY);
-        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-        glDisableClientState(GL_COLOR_ARRAY);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glUseProgram(0);
-        glDisable(GL_TEXTURE_2D);
+        glDisableVertexAttribArray(2);
 
         if (hit && !game.inventory_open) {
             if (const auto selected = view.indices.find(hit->tile.center); selected != view.indices.end()) {
@@ -749,18 +860,15 @@ struct Renderer::Data {
                 const double lower = static_cast<double>(hit->layer-view.level)
                     - game.player.feet.relative_to(view.level)-eye_height;
                 const double upper = lower+(water ? .84 : 1);
-                const auto model = compose(observer, offsets[selected->second].local);
+                const auto model = compose(observer, offsets()[selected->second].local);
                 constexpr std::array endpoints{std::array{0.0, 0.0}, std::array{1.0, 0.0},
                     std::array{1.0, 1.0}, std::array{0.0, 1.0}};
+                std::vector<ScreenVertex> lines;
+                lines.reserve(8+16*tessellation);
                 const auto point = [&](double u, double v, double y) {
                     const auto p = project_for_camera(transform_point(model, square_point(u, v)), y);
-                    glVertex3d(p.x, p.y, -p.forward);
+                    lines.push_back({static_cast<float>(p.x), static_cast<float>(p.y), -static_cast<float>(p.forward), 0, 0});
                 };
-                glEnable(GL_POLYGON_OFFSET_LINE);
-                glPolygonOffset(-2, -2);
-                glColor3f(.23F, .28F, .19F);
-                glLineWidth(1.5F);
-                glBegin(GL_LINES);
                 for (int i = 0; i < 4; ++i) {
                     const auto [u, v] = endpoints[i];
                     const auto [x, z] = endpoints[(i+1)%4];
@@ -774,37 +882,35 @@ struct Renderer::Data {
                         point(std::lerp(u, x, b), std::lerp(v, z, b), upper);
                     }
                 }
-                glEnd();
-                glLineWidth(1);
-                glDisable(GL_POLYGON_OFFSET_LINE);
+                begin_screen(projection);
+                glBindTexture(GL_TEXTURE_2D, white);
+                glUniform4f(screen_tint, .23F, .28F, .19F, 1);
+                glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(lines.size()*sizeof(ScreenVertex)), lines.data(), GL_STREAM_DRAW);
+                glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
             }
         }
     }
 
-    void hud(const Game& game, const std::optional<Hit>& target, const InputView& input) {
+    void hud(const Game& game, const std::optional<Hit>& target, InputView input) {
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glMatrixMode(GL_PROJECTION);
-        glLoadIdentity();
-        glOrtho(0, width, height, 0, -1, 1);
-        glMatrixMode(GL_MODELVIEW);
-        glLoadIdentity();
+        input.mouse_x = input.mouse_x*hud_width/width;
+        input.mouse_y = input.mouse_y*hud_height/height;
+        const int ui_width = hud_width, ui_height = hud_height;
+        begin_screen({2.0F/ui_width,0,0,0, 0,-2.0F/ui_height,0,0, 0,0,-1,0, -1,1,0,1});
 
         if (!game.inventory_open) {
-            const int box = 47;
-            const int gap = 3;
-            const int start = (width-(box+gap)*9+gap)/2;
             for (int i = 0; i < 9; ++i) {
-                const Rect cell{start+i*(box+gap), height-64, box, box};
+                const auto cell = hotbar_cell(ui_width, ui_height, i);
                 slot(cell, game.inventory.slots[i], i == game.inventory.selected);
                 text(std::to_string(i+1), cell.x+4, cell.y+2);
             }
             if (game.inventory.held().count) {
-                text(material_name(game.inventory.held().item), width/2, height-88, false, true);
+                text(material_name(game.inventory.held().item), ui_width/2, ui_height-88, false, true);
             }
-            const int mid_x = width/2;
-            const int mid_y = height/2;
+            const int mid_x = ui_width/2;
+            const int mid_y = ui_height/2;
             if (!input.paused) {
                 fill({mid_x-7, mid_y-1, 15, 3}, .13F, .17F, .16F, .85F);
                 fill({mid_x-1, mid_y-7, 3, 15}, .13F, .17F, .16F, .85F);
@@ -831,15 +937,15 @@ struct Renderer::Data {
             }
             if (target && input.show_help) text(material_name(target->material), mid_x, mid_y+28, false, true);
             if (input.paused) {
-                fill({0, 0, width, height}, .10F, .16F, .13F, .68F);
+                fill({0, 0, ui_width, ui_height}, .10F, .16F, .13F, .68F);
                 text("Paused", mid_x, mid_y-48, true, true);
-                text("Esc  Resume     Q  Save and quit", mid_x, mid_y, false, true);
+                text(input.browser ? "Resume to keep playing" : "Esc  Resume     Q  Save and quit", mid_x, mid_y, false, true);
             }
             return;
         }
 
-        fill({0, 0, width, height}, .12F, .16F, .14F, .63F);
-        const auto controls = layout(width, height, game.inventory.station);
+        fill({0, 0, ui_width, ui_height}, .12F, .16F, .14F, .63F);
+        const auto controls = layout(ui_width, ui_height, game.inventory.station);
         const auto panel = controls.panel;
         fill(panel, .11F, .17F, .15F, .98F);
         const auto station = game.inventory.station;
@@ -851,10 +957,10 @@ struct Renderer::Data {
         }
         text("→", panel.x+201, panel.y+83, true);
         slot(controls.output, game.inventory.result(), controls.output.contains(input.mouse_x, input.mouse_y));
-        text(station == Station::furnace ? "Ore then coal" : "Left click  Move",
+        text(station == Station::furnace ? "Ore then coal" : (input.touch ? "Tap  Move" : "Left click  Move"),
             panel.x+300, panel.y+70);
-        text("Right click  Split", panel.x+300, panel.y+94);
-        text("T  Return to world", panel.x+300, panel.y+118);
+        text(input.touch ? "Hold  Split" : "Right click  Split", panel.x+300, panel.y+94);
+        if (!input.touch) text("T  Return to world", panel.x+300, panel.y+118);
         text("Inventory", panel.x+35, panel.y+190);
         Stack hovered{};
         for (std::size_t i = 0; i < controls.storage.size(); ++i) {
@@ -889,6 +995,9 @@ void Renderer::draw(Game& game, const std::optional<Hit>& target, const InputVie
     auto& renderer = *data_;
     SDL_GL_GetDrawableSize(renderer.window, &renderer.width, &renderer.height);
     if (!renderer.width || !renderer.height) return;
+    const double ui_scale = input.browser ? std::min({1.0, renderer.width/540.0, renderer.height/464.0}) : 1.0;
+    renderer.hud_width = static_cast<int>(renderer.width/ui_scale);
+    renderer.hud_height = static_cast<int>(renderer.height/ui_scale);
     glViewport(0, 0, renderer.width, renderer.height);
     glClearColor(sky[0], sky[1], sky[2], 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -897,7 +1006,10 @@ void Renderer::draw(Game& game, const std::optional<Hit>& target, const InputVie
 }
 
 SlotHit Renderer::slot_at(const Inventory& inventory, int x, int y) const {
-    const auto controls = layout(data_->width, data_->height, inventory.station);
+    if (!data_->width || !data_->height) return {};
+    x = x*data_->hud_width/data_->width;
+    y = y*data_->hud_height/data_->height;
+    const auto controls = layout(data_->hud_width, data_->hud_height, inventory.station);
     for (std::size_t i = 0; i < controls.storage.size(); ++i) {
         if (controls.storage[i].contains(x, y)) return {SlotKind::storage, static_cast<int>(i)};
     }
@@ -906,6 +1018,16 @@ SlotHit Renderer::slot_at(const Inventory& inventory, int x, int y) const {
     }
     if (controls.output.contains(x, y)) return {SlotKind::output, 0};
     return {};
+}
+
+int Renderer::hotbar_at(int x, int y) const {
+    if (!data_->width || !data_->height) return -1;
+    x = x*data_->hud_width/data_->width;
+    y = y*data_->hud_height/data_->height;
+    for (int i = 0; i < 9; ++i) {
+        if (hotbar_cell(data_->hud_width, data_->hud_height, i).contains(x, y)) return i;
+    }
+    return -1;
 }
 
 void Renderer::screenshot(const std::filesystem::path& path) const {
@@ -937,9 +1059,13 @@ bool Renderer::center_has_sky() const {
 }
 
 float Renderer::center_depth() const {
+#ifndef __EMSCRIPTEN__
     float depth = 1;
     glReadPixels(data_->width/2, data_->height/2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
     return depth;
+#else
+    return 1;
+#endif
 }
 
 }  // namespace hc

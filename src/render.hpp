@@ -16,6 +16,8 @@ struct InputView {
     bool paused{};
     bool show_help{};
     bool diagnostics{};
+    bool browser{};
+    bool touch{};
 };
 
 enum class SlotKind { none, storage, crafting, output };
@@ -41,6 +43,7 @@ public:
     void observe_frame(double seconds);
     RenderStats stats() const;
     SlotHit slot_at(const Inventory& inventory, int x, int y) const;
+    int hotbar_at(int x, int y) const;
     void screenshot(const std::filesystem::path& path) const;
     bool center_has_sky() const;
     float center_depth() const;

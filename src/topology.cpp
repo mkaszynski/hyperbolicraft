@@ -1,7 +1,7 @@
 #include "topology.hpp"
 
 #include <algorithm>
-#include <unordered_set>
+#include <limits>
 
 namespace hc {
 namespace {
@@ -133,14 +133,14 @@ Quad operator-(const Quad& lhs, const Quad& rhs) {
     return {lhs.a - rhs.a, lhs.b - rhs.b};
 }
 Quad operator*(const Quad& lhs, const Quad& rhs) {
-    const mpz_class product = lhs.b*rhs.b;
+    const Integer product = lhs.b*rhs.b;
     return {lhs.a*rhs.a + product, lhs.a*rhs.b + lhs.b*rhs.a + product};
 }
 
 int sign(const Quad& value) {
-    const mpz_class rational = 2*value.a + value.b;
-    const int sign_r = mpz_sgn(rational.get_mpz_t());
-    const int sign_b = mpz_sgn(value.b.get_mpz_t());
+    const Integer rational = 2*value.a + value.b;
+    const int sign_r = (rational > 0) - (rational < 0);
+    const int sign_b = (value.b > 0) - (value.b < 0);
     if (sign_r == 0) return sign_b;
     if (sign_b == 0 || sign_r == sign_b) return sign_r;
     return rational*rational > 5*value.b*value.b ? sign_r : sign_b;
@@ -156,14 +156,25 @@ std::uint64_t TileHash::operator()(const Tile& tile) const {
     std::uint64_t hash = 0x73bcd10ef6a91852ULL;
     for (const auto& coordinate : tile) {
         for (const auto* number : {&coordinate.a, &coordinate.b}) {
+#ifdef __EMSCRIPTEN__
+            const auto& integer = number->backend();
+            const int sign = (*number > 0) - (*number < 0);
+            const auto limbs = sign ? integer.size() : 0;
+            constexpr int bits = sizeof(*integer.limbs())*8;
+            const auto limb_at = [&](std::size_t i) { return integer.limbs()[i]; };
+#else
             const auto integer = number->get_mpz_t();
             const auto limbs = mpz_size(integer);
-            hash = mix(hash ^ (static_cast<std::uint64_t>(mpz_sgn(integer)+1) << 61));
-            // Hash base-2^32 digits so 32- and 64-bit GMP builds generate the same world.
+            const int sign = mpz_sgn(integer);
+            constexpr int bits = GMP_NUMB_BITS;
+            const auto limb_at = [&](std::size_t i) { return mpz_getlimbn(integer, static_cast<mp_size_t>(i)); };
+#endif
+            hash = mix(hash ^ (static_cast<std::uint64_t>(sign+1) << 61));
+            // Canonical base-2^32 digits give the same world on both integer backends.
             for (std::size_t i = 0; i < limbs; ++i) {
-                const std::uint64_t limb = mpz_getlimbn(integer, static_cast<mp_size_t>(i));
+                const std::uint64_t limb = limb_at(i);
                 hash = mix(hash ^ (limb & 0xffffffffULL));
-                if constexpr (GMP_NUMB_BITS == 64) {
+                if constexpr (bits == 64) {
                     if (i + 1 != limbs || limb >> 32) hash = mix(hash ^ (limb >> 32));
                 }
             }
@@ -211,20 +222,29 @@ Frame parent(const Frame& frame) {
     return best;
 }
 
-std::vector<NearbyTile> neighborhood(const Frame& origin, int radius) {
-    std::vector<NearbyTile> result{{origin, identity, 0}};
-    std::unordered_set<Tile, TileHash> seen{origin.center};
-    for (std::size_t i = 0; i < result.size(); ++i) {
-        const auto current = result[i];
-        if (current.steps == radius) continue;
+Neighborhood::Neighborhood(const Frame& origin) : tiles_{{origin, identity, 0}}, seen_{origin.center} {}
+
+bool Neighborhood::ready(int radius) const {
+    return next_ == tiles_.size() || tiles_[next_].steps >= radius;
+}
+
+void Neighborhood::advance(int radius, std::size_t sources) {
+    while (sources && !ready(radius)) {
+        --sources;
+        const auto current = tiles_[next_++];
         for (int face = 0; face < 4; ++face) {
             auto next = current.frame.across(face);
-            if (seen.insert(next.center).second) {
-                result.push_back({std::move(next), compose(current.local, mirror(face)), current.steps + 1});
+            if (seen_.insert(next.center).second) {
+                tiles_.push_back({std::move(next), compose(current.local, mirror(face)), current.steps + 1});
             }
         }
     }
-    return result;
+}
+
+std::vector<NearbyTile> neighborhood(const Frame& origin, int radius) {
+    Neighborhood result(origin);
+    result.advance(radius, std::numeric_limits<std::size_t>::max());
+    return result.take_tiles();
 }
 
 }  // namespace hc

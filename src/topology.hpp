@@ -3,7 +3,13 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <unordered_set>
+
+#ifdef __EMSCRIPTEN__
+#include <boost/multiprecision/cpp_int.hpp>
+#else
 #include <gmpxx.h>
+#endif
 #include <vector>
 
 namespace hc {
@@ -26,9 +32,15 @@ Vec square_point(double u, double v);
 const Matrix& mirror(int face);
 int outside_face(const Vec& point);
 
+#ifdef __EMSCRIPTEN__
+using Integer = boost::multiprecision::number<boost::multiprecision::cpp_int_backend<>, boost::multiprecision::et_off>;
+#else
+using Integer = mpz_class;
+#endif
+
 struct Quad {
-    mpz_class a;
-    mpz_class b;
+    Integer a;
+    Integer b;
     bool operator==(const Quad&) const = default;
 };
 
@@ -60,6 +72,20 @@ struct NearbyTile {
     Frame frame;
     Matrix local;
     int steps;
+};
+
+class Neighborhood {
+public:
+    explicit Neighborhood(const Frame& origin);
+    void advance(int radius, std::size_t sources);
+    bool ready(int radius) const;
+    const std::vector<NearbyTile>& tiles() const { return tiles_; }
+    std::vector<NearbyTile> take_tiles() { return std::move(tiles_); }
+
+private:
+    std::vector<NearbyTile> tiles_;
+    std::unordered_set<Tile, TileHash> seen_;
+    std::size_t next_{};
 };
 
 std::vector<NearbyTile> neighborhood(const Frame& origin, int radius);
