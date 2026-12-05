@@ -3,6 +3,7 @@
 #include "save.hpp"
 
 #include <SDL_ttf.h>
+#include <fontconfig/fontconfig.h>
 
 #include <algorithm>
 #include <charconv>
@@ -100,6 +101,7 @@ struct Desktop {
         window.reset();
         if (TTF_WasInit()) TTF_Quit();
         SDL_Quit();
+        FcFini();
     }
 };
 
