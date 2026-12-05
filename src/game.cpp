@@ -107,7 +107,7 @@ Game::Game(std::uint64_t seed) : world(seed) {
 
 void Game::look(double angle, double vertical) {
     player.view = orthonormalize(compose(player.view, yaw(angle)));
-    player.pitch = std::clamp(player.pitch + vertical, -1.54, 1.54);
+    player.pitch = std::clamp(player.pitch + vertical, -pitch_limit, pitch_limit);
 }
 
 std::optional<std::array<double, 2>> Game::collision(const Player& candidate) {
@@ -240,7 +240,7 @@ std::optional<Hit> Game::target(double max_reach) {
     std::int64_t layer = eye.layer;
     Vec origin = column(player.view, 0);
     Vec direction = column(player.view, 2);
-    const CameraRay ray(player.pitch);
+    const CameraRay ray(player.pitch, player.optical_altitude());
     double start = 0;
     for (int steps = 0; steps < 80; ++steps) {
         const double lower = static_cast<double>(layer-eye.layer) - eye.fraction;
@@ -260,7 +260,9 @@ std::optional<Hit> Game::target(double max_reach) {
                 crossed = side;
             }
         }
-        if (!std::isfinite(end) || end > max_reach) return std::nullopt;
+        if (!std::isfinite(end)) return std::nullopt;
+        const double distance = ray.world_distance(end);
+        if (distance > max_reach && !ray.can_return_to_eye_height(end)) return std::nullopt;
 
         const auto previous_tile = tile;
         const auto previous_layer = layer;
@@ -274,8 +276,9 @@ std::optional<Hit> Game::target(double max_reach) {
         start = end;
         const auto material = world.get(tile, layer);
         if (material != Material::air && material != Material::water) {
+            if (distance > max_reach) return std::nullopt;
             const int face = crossed >= 0 ? crossed : (rise > 0 ? 4 : 5);
-            return Hit{tile, previous_tile, layer, previous_layer, face, material, end};
+            return Hit{tile, previous_tile, layer, previous_layer, face, material, distance};
         }
     }
     return std::nullopt;

@@ -35,6 +35,7 @@ constexpr int mesh_columns_per_frame = 96;
 constexpr std::size_t mesh_cache_limit = 6500;
 constexpr std::size_t mesh_byte_limit = 64 * 1024 * 1024;
 constexpr int tessellation = 4;
+constexpr int wall_height_segments = 2;
 constexpr double starting_fog = 3.2;
 constexpr double maximum_fog = 7.4;
 constexpr std::int64_t view_height = 15;
@@ -92,6 +93,7 @@ struct View {
 
 struct Candidate {
     std::size_t index{};
+    std::int64_t level{};
     double time{};
 };
 
@@ -161,7 +163,7 @@ void surface(std::vector<Vert>& output, const std::array<Vec, 25>& horizontal,
     int face, double y, Material material, float light, float alpha = 1) {
     const auto point = [&](int x, int z) -> const Vec& { return horizontal[z*5+x]; };
     constexpr double step = 1.0/tessellation;
-    const int count = face < 4 ? 1 : tessellation;
+    const int count = face < 4 ? wall_height_segments : tessellation;
     const bool water = material == Material::water;
     const double top = water ? 0.84 : 1.0;
     for (int j = 0; j < count; ++j) {
@@ -173,10 +175,12 @@ void surface(std::vector<Vert>& output, const std::array<Vec, 25>& horizontal,
                     : point(i, face == 2 ? 4 : 0);
                 const auto& b = face < 2 ? point(face == 0 ? 4 : 0, i+1)
                     : point(i+1, face == 2 ? 4 : 0);
-                append_quad(output, {{vertex(a, y, material, u, 1, light, alpha),
-                    vertex(b, y, material, u+step, 1, light, alpha),
-                    vertex(b, y+top, material, u+step, 0, light, alpha),
-                    vertex(a, y+top, material, u, 0, light, alpha)}});
+                const double low = static_cast<double>(j)/wall_height_segments;
+                const double high = static_cast<double>(j+1)/wall_height_segments;
+                append_quad(output, {{vertex(a, y+top*low, material, u, 1-low, light, alpha),
+                    vertex(b, y+top*low, material, u+step, 1-low, light, alpha),
+                    vertex(b, y+top*high, material, u+step, 1-high, light, alpha),
+                    vertex(a, y+top*high, material, u, 1-high, light, alpha)}});
             } else {
                 const double h = y + (face == 4 ? top : 0);
                 append_quad(output, {{vertex(point(i, j), h, material, u, v, light, alpha),
@@ -308,35 +312,65 @@ GLuint world_program() {
 uniform mat3 observer;
 uniform float eye;
 uniform float edge;
+uniform vec2 optical_eye;
 varying vec2 uv;
 varying vec4 tint;
-varying vec3 fog_position;
+varying float optical_distance;
+varying float fog_distance;
+
+float inverse_sinh(float x) {
+    if (x < 1.0) return log(x + sqrt(1.0 + x*x));
+    float inverse = 1.0/x;
+    return log(x) + log(1.0 + sqrt(1.0 + inverse*inverse));
+}
+
 void main() {
     vec3 position = observer * gl_Vertex.xyz;
     float height = gl_Vertex.w - eye;
-    float radius = length(position.yz);
-    // GLSL 1.20 has no asinh. The series keeps the ratio stable near zero.
-    float ratio = radius > 0.01 ? log(radius + sqrt(1.0 + radius * radius)) / radius
-                                : 1.0 - radius * radius / 6.0;
-    vec2 horizontal = (ratio / edge) * position.yz;
-    vec3 view = vec3(horizontal.x, height, -horizontal.y);
+    float eye_y = optical_eye.x;
+    float eye_time = optical_eye.y;
+    float delta = height*edge;
+    float vertex_y = eye_y+delta;
+    float vertex_time = length(vec2(1.0, vertex_y));
+    float difference = eye_y*vertex_y > 0.0
+        ? delta*(vertex_y+eye_y)/(eye_time*vertex_y+eye_y*vertex_time)
+        : eye_time*vertex_y-eye_y*vertex_time;
+    float radial = dot(position.yz, position.yz)/(position.x+1.0);
+    float time = length(vec2(1.0, difference))/vertex_time+eye_time*radial;
+    vec3 direction = vec3(position.y, difference/vertex_time-eye_y*radial, -position.z);
+    vec3 view = direction/(edge*time);
     gl_Position = gl_ModelViewProjectionMatrix * vec4(view, 1.0);
+    // The compact Klein coords lose depth precision near the sphere. Use the
+    // Lorentz time coordinate to compute optical distance without that loss.
+    float inverse_time = min(1.0, (1.0/vertex_time)/time);
+    optical_distance = (log(1.0 + sqrt(1.0 - inverse_time*inverse_time)) - log(inverse_time))/edge;
+    float horizontal = inverse_sinh(length(position.yz));
+    float vertical = inverse_sinh(abs(difference));
+    fog_distance = length(vec2(horizontal, 0.40*vertical))/edge;
     uv = gl_MultiTexCoord0.xy;
     tint = gl_Color;
-    fog_position = vec3(horizontal, height * 0.40);
 }
 )shader";
     constexpr const char* fragment_source = R"shader(#version 120
 uniform sampler2D atlas;
 uniform vec2 fog_range;
 uniform vec3 fog_color;
+uniform float inverse_depth_distance;
+uniform bool outline;
 varying vec2 uv;
 varying vec4 tint;
-varying vec3 fog_position;
+varying float optical_distance;
+varying float fog_distance;
 void main() {
+    gl_FragDepth = clamp(optical_distance*inverse_depth_distance, 0.0, 1.0);
+    if (outline) {
+        gl_FragDepth = max(0.0, gl_FragDepth - 0.00005);
+        gl_FragColor = tint;
+        return;
+    }
     vec4 color = texture2D(atlas, uv) * tint;
     if (color.a < 0.16) discard;
-    float fog = smoothstep(fog_range.x, fog_range.y, length(fog_position));
+    float fog = smoothstep(fog_range.x, fog_range.y, fog_distance);
     gl_FragColor = vec4(mix(color.rgb, fog_color, fog), mix(color.a, 1.0, fog));
 }
 )shader";
@@ -484,10 +518,10 @@ struct Renderer::Data {
         mesh_revision = world.revision();
     }
 
-    void upload(World& world, const Frame& frame) {
+    void upload(World& world, const Frame& frame, std::int64_t level) {
         std::array<Frame, 4> neighbors{};
         for (int side = 0; side < 4; ++side) neighbors[side] = frame.across(side);
-        auto geometry = build_column(world, frame, neighbors, view.level);
+        auto geometry = build_column(world, frame, neighbors, level);
         Batch mesh;
         mesh.frame = frame;
         for (int side = 0; side < 4; ++side) mesh.neighbors[side] = std::move(neighbors[side].center);
@@ -508,7 +542,7 @@ struct Renderer::Data {
             glBindBuffer(GL_ARRAY_BUFFER, mesh.buffer);
             glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mesh.bytes), geometry.solid.data(), GL_STATIC_DRAW);
         }
-        const Block key{frame.center, view.level};
+        const Block key{frame.center, level};
         mesh.age = mesh_age.insert(mesh_age.end(), key);
         mesh_bytes += mesh.bytes;
         meshes.emplace(key, std::move(mesh));
@@ -525,11 +559,11 @@ struct Renderer::Data {
         return *slot;
     }
 
-    void acquire(World& world, std::size_t index, int& built) {
+    void acquire(World& world, std::size_t index, std::int64_t level, int& built) {
         const auto& frame = address(index);
-        const auto found = meshes.find({frame.center, view.level});
+        const auto found = meshes.find({frame.center, level});
         if (found == meshes.end()) {
-            upload(world, frame);
+            upload(world, frame, level);
             ++built;
         } else {
             mesh_age.splice(mesh_age.end(), mesh_age, found->second.age);
@@ -559,18 +593,32 @@ struct Renderer::Data {
         return inverse(compose(tile_to_anchor, player.view));
     }
 
-    void stream(Game& game, const Matrix& observer, double eye, double aspect) {
+    void stream(Game& game, const Matrix& observer, double aspect) {
         invalidate(game.world);
-        const ViewCone cone(game.player.pitch, aspect, 1.13);
+        const ViewCone cone(game.player.pitch, aspect, game.player.optical_altitude(), 1.13);
         candidates.clear();
         const double pixel_limit = std::asinh(height*edge_length/(.70*std::tan(half_vertical_fov)))/edge_length;
         const bool extending = extended_offsets.valid();
         const double requested = extending ? 4.25 : std::clamp(pixel_limit, 4.5, maximum_fog);
         const double last_time = std::cosh((requested+.76)*edge_length);
-        for (std::size_t i = 0; i < offsets.size(); ++i) {
-            const auto point = transform_point(observer, center(offsets[i].local));
-            if (point[0] > last_time || !cone.intersects(point, -view_height-eye, view_height+1-eye)) continue;
-            candidates.push_back({i, point[0]});
+        const auto add_band = [&](std::int64_t level) {
+            const double eye = game.player.feet.relative_to(level)+eye_height;
+            for (std::size_t i = 0; i < offsets.size(); ++i) {
+                const auto point = transform_point(observer, center(offsets[i].local));
+                if (point[0] > last_time || !cone.intersects(point, -view_height-eye, view_height+1-eye)) continue;
+                candidates.push_back({i, level, point[0]});
+            }
+        };
+        add_band(view.level);
+        const auto surface = ground_layer+max_tree_height;
+        if (view.level-view_height > surface) {
+            const double ground_distance = (std::asinh(game.player.optical_altitude()*edge_length)
+                + std::asinh(eye_height*edge_length))/edge_length;
+            if (ground_distance < requested) {
+                // Cover the terrain when the local band has moved above it.
+                // Each layer belongs to at most one of these two bands.
+                add_band(std::min(surface, view.level-2*view_height-1));
+            }
         }
         std::ranges::sort(candidates, {}, &Candidate::time);
 
@@ -584,16 +632,16 @@ struct Renderer::Data {
         int built = 0;
         // Always keep the player's tile and its immediate neighbors available
         // during a turn or a change of anchor.
-        for (std::size_t i = 0; offsets[i].steps <= 1; ++i) acquire(game.world, i, built);
+        for (std::size_t i = 0; offsets[i].steps <= 1; ++i) acquire(game.world, i, view.level, built);
         int resolved = 0;
         for (const auto& candidate : candidates) {
             const auto& slot = view.addresses[candidate.index];
-            if (slot && meshes.contains({slot->center, view.level})) continue;
+            if (slot && meshes.contains({slot->center, candidate.level})) continue;
             if (built >= mesh_columns_per_frame || (resolved >= 7 && std::chrono::steady_clock::now() >= deadline)) {
                 boundary = std::min(boundary, candidate.time);
                 break;
             }
-            acquire(game.world, candidate.index, built);
+            acquire(game.world, candidate.index, candidate.level, built);
             ++resolved;
         }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -662,8 +710,9 @@ struct Renderer::Data {
         const auto observer = update_view(game.player);
         const double aspect = static_cast<double>(width)/height;
         const double eye = game.player.feet.relative_to(view.level)+eye_height;
-        stream(game, observer, eye, aspect);
-        const ViewCone cone(game.player.pitch, aspect);
+        stream(game, observer, aspect);
+        const double optical_eye = game.player.optical_altitude()*edge_length;
+        const ViewCone cone(game.player.pitch, aspect, game.player.optical_altitude());
         drawn_columns = 0;
         drawn_face_steps = 0;
         glEnable(GL_DEPTH_TEST);
@@ -671,16 +720,24 @@ struct Renderer::Data {
         glDisable(GL_BLEND);
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
-        const double half = near_plane*std::tan(half_vertical_fov);
-        glFrustum(-half*aspect, half*aspect, -half, half, near_plane, far_plane);
+        const double optical_time = std::hypot(1.0, optical_eye);
+        const double near = near_plane/optical_time;
+        const double half = near*std::tan(half_vertical_fov);
+        glFrustum(-half*aspect, half*aspect, -half, half, near, far_plane);
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
         glRotated(-game.player.pitch*180.0/std::numbers::pi, 1, 0, 0);
 
         glUseProgram(program);
         const auto observer_location = glGetUniformLocation(program, "observer");
-        glUniform1f(glGetUniformLocation(program, "eye"), static_cast<float>(eye));
+        const auto outline_location = glGetUniformLocation(program, "outline");
+        const auto eye_location = glGetUniformLocation(program, "eye");
+        glUniform1i(outline_location, 0);
+        glUniform1f(glGetUniformLocation(program, "inverse_depth_distance"), static_cast<float>(1/depth_distance));
+        glUniform1f(eye_location, static_cast<float>(eye));
         glUniform1f(glGetUniformLocation(program, "edge"), static_cast<float>(edge_length));
+        glUniform2f(glGetUniformLocation(program, "optical_eye"), static_cast<float>(optical_eye),
+            static_cast<float>(optical_time));
         glUniform2f(glGetUniformLocation(program, "fog_range"), fog_distance*.70, fog_distance);
         glUniform3fv(glGetUniformLocation(program, "fog_color"), 1, sky.data());
         glUniform1i(glGetUniformLocation(program, "atlas"), 0);
@@ -689,12 +746,22 @@ struct Renderer::Data {
         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
 
-        const auto draw_batch = [&](const Batch& batch, const Matrix& local, bool water) {
+        const auto set_observer = [&](const Matrix& local) {
             std::array<float, 9> uniform{};
             for (int i = 0; i < 3; ++i) {
                 for (int j = 0; j < 3; ++j) uniform[i+3*j] = static_cast<float>(local[i][j]);
             }
             glUniformMatrix3fv(observer_location, 1, GL_FALSE, uniform.data());
+        };
+        auto active_level = view.level;
+        const auto set_level = [&](std::int64_t level) {
+            if (level == active_level) return;
+            active_level = level;
+            glUniform1f(eye_location, static_cast<float>(game.player.feet.relative_to(level)+eye_height));
+        };
+        const auto draw_batch = [&](const Batch& batch, const Matrix& local, std::int64_t level, bool water) {
+            set_level(level);
+            set_observer(local);
             glBindBuffer(GL_ARRAY_BUFFER, batch.buffer);
             glVertexPointer(4, GL_FLOAT, sizeof(Vert), nullptr);
             glTexCoordPointer(2, GL_FLOAT, sizeof(Vert), reinterpret_cast<const void*>(offsetof(Vert, u)));
@@ -704,6 +771,7 @@ struct Renderer::Data {
         struct WaterBatch {
             const Batch* mesh;
             Matrix local;
+            std::int64_t level;
         };
         std::vector<WaterBatch> water_batches;
         const double fog_time = std::cosh((fog_distance+.76)*edge_length);
@@ -711,25 +779,26 @@ struct Renderer::Data {
             if (candidate.time > fog_time) break;
             const auto& frame = view.addresses[candidate.index];
             if (!frame) continue;
-            const auto found = meshes.find({frame->center, view.level});
+            const auto found = meshes.find({frame->center, candidate.level});
             if (found == meshes.end()) continue;
             auto& batch = found->second;
             mesh_age.splice(mesh_age.end(), mesh_age, batch.age);
             if (!batch.buffer) continue;
             auto local = compose(observer, offsets[candidate.index].local);
-            if (!cone.intersects(center(local), batch.min_height-eye, batch.max_height-eye)) continue;
+            const double band_eye = game.player.feet.relative_to(candidate.level)+eye_height;
+            if (!cone.intersects(center(local), batch.min_height-band_eye, batch.max_height-band_eye)) continue;
             if (batch.frame != *frame) local = compose(local, orientation(batch.frame, *frame));
             ++drawn_columns;
             drawn_face_steps = std::max(drawn_face_steps, offsets[candidate.index].steps);
-            if (batch.solids) draw_batch(batch, local, false);
-            if (batch.water) water_batches.push_back({&batch, local});
+            if (batch.solids) draw_batch(batch, local, candidate.level, false);
+            if (batch.water) water_batches.push_back({&batch, local, candidate.level});
         }
         if (!water_batches.empty()) {
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDepthMask(GL_FALSE);
             for (auto i = water_batches.rbegin(); i != water_batches.rend(); ++i) {
-                draw_batch(*i->mesh, i->local, true);
+                draw_batch(*i->mesh, i->local, i->level, true);
             }
             glDepthMask(GL_TRUE);
             glDisable(GL_BLEND);
@@ -738,31 +807,32 @@ struct Renderer::Data {
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         glDisableClientState(GL_COLOR_ARRAY);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glUseProgram(0);
         glDisable(GL_TEXTURE_2D);
 
         if (hit && !game.inventory_open) {
             if (const auto selected = view.indices.find(hit->tile.center); selected != view.indices.end()) {
                 const bool water = hit->material == Material::water;
-                const double lower = static_cast<double>(hit->layer-view.level)
-                    - game.player.feet.relative_to(view.level)-eye_height;
+                const double lower = static_cast<double>(hit->layer-view.level);
                 const double upper = lower+(water ? .84 : 1);
-                const auto model = compose(observer, offsets[selected->second].local);
+                set_level(view.level);
+                set_observer(compose(observer, offsets[selected->second].local));
+                glUniform1i(outline_location, 1);
                 constexpr std::array endpoints{std::array{0.0, 0.0}, std::array{1.0, 0.0},
                     std::array{1.0, 1.0}, std::array{0.0, 1.0}};
                 const auto point = [&](double u, double v, double y) {
-                    const auto p = project_for_camera(transform_point(model, square_point(u, v)), y);
-                    glVertex3d(p.x, p.y, -p.forward);
+                    const auto p = square_point(u, v);
+                    glVertex4d(p[0], p[1], p[2], y);
                 };
-                glEnable(GL_POLYGON_OFFSET_LINE);
-                glPolygonOffset(-2, -2);
                 glColor3f(.23F, .28F, .19F);
                 glLineWidth(1.5F);
                 glBegin(GL_LINES);
                 for (int i = 0; i < 4; ++i) {
                     const auto [u, v] = endpoints[i];
                     const auto [x, z] = endpoints[(i+1)%4];
-                    point(u, v, lower); point(u, v, upper);
+                    for (int j = 0; j < wall_height_segments; ++j) {
+                        point(u, v, std::lerp(lower, upper, static_cast<double>(j)/wall_height_segments));
+                        point(u, v, std::lerp(lower, upper, static_cast<double>(j+1)/wall_height_segments));
+                    }
                     for (int k = 0; k < tessellation; ++k) {
                         const double a = static_cast<double>(k)/tessellation;
                         const double b = static_cast<double>(k+1)/tessellation;
@@ -774,9 +844,9 @@ struct Renderer::Data {
                 }
                 glEnd();
                 glLineWidth(1);
-                glDisable(GL_POLYGON_OFFSET_LINE);
             }
         }
+        glUseProgram(0);
     }
 
     void hud(const Game& game, const std::optional<Hit>& target, const InputView& input) {

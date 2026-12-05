@@ -2,11 +2,13 @@
 
 #include "inventory.hpp"
 
+#include <numbers>
 #include <optional>
 
 namespace hc {
 
 inline constexpr double eye_height = 1.62;
+inline constexpr double pitch_limit = std::numbers::pi/2;
 inline constexpr double body_height = 1.75;
 inline constexpr double reach = 5.7;
 inline constexpr double gravity = 36.0;
@@ -26,6 +28,7 @@ struct Player {
     double pitch{};
     double vertical_speed{};
     bool grounded{};
+    double optical_altitude() const { return feet.relative_to(ground_layer+1); }
 };
 
 struct Move {

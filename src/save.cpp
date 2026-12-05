@@ -66,7 +66,7 @@ void write_stack(std::ostream& stream, Stack stack) {
 bool valid_pose(const Player& player) {
     if (player.feet.layer <= -height_limit || player.feet.layer >= height_limit
         || !(player.feet.fraction >= 0 && player.feet.fraction < 1)
-        || !std::isfinite(player.pitch) || std::abs(player.pitch) > 1.54
+        || !std::isfinite(player.pitch) || std::abs(player.pitch) > pitch_limit
         || !std::isfinite(player.vertical_speed) || std::abs(player.vertical_speed) > 36.1) return false;
     for (const auto& row : player.view) {
         for (double value : row) if (!std::isfinite(value) || std::abs(value) > 4) return false;
