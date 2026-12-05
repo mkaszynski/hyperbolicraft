@@ -240,7 +240,7 @@ std::optional<Hit> Game::target(double max_reach) {
     std::int64_t layer = eye.layer;
     Vec origin = column(player.view, 0);
     Vec direction = column(player.view, 2);
-    const CameraRay ray(player.pitch, player.optical_altitude());
+    const CameraRay ray(player.pitch);
     double start = 0;
     for (int steps = 0; steps < 80; ++steps) {
         const double lower = static_cast<double>(layer-eye.layer) - eye.fraction;
@@ -261,8 +261,8 @@ std::optional<Hit> Game::target(double max_reach) {
             }
         }
         if (!std::isfinite(end)) return std::nullopt;
-        const double distance = ray.world_distance(end);
-        if (distance > max_reach && !ray.can_return_to_eye_height(end)) return std::nullopt;
+        const double distance = std::hypot(ray.horizontal_distance(end), ray.height(end));
+        if (distance > max_reach) return std::nullopt;
 
         const auto previous_tile = tile;
         const auto previous_layer = layer;
@@ -276,7 +276,6 @@ std::optional<Hit> Game::target(double max_reach) {
         start = end;
         const auto material = world.get(tile, layer);
         if (material != Material::air && material != Material::water) {
-            if (distance > max_reach) return std::nullopt;
             const int face = crossed >= 0 ? crossed : (rise > 0 ? 4 : 5);
             return Hit{tile, previous_tile, layer, previous_layer, face, material, distance};
         }

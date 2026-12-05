@@ -43,7 +43,7 @@ public:
     SlotHit slot_at(const Inventory& inventory, int x, int y) const;
     void screenshot(const std::filesystem::path& path) const;
     bool center_has_sky() const;
-    float depth_at(double x, double y) const;
+    float center_depth() const;
 
 private:
     struct Data;

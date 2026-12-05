@@ -8,90 +8,71 @@
 
 namespace hc {
 
+// Match the camera's local scale in all three directions near eye level.
+// The scaling plane is just below the eye so changing depth also changes
+// visible foreshortening after the perspective divide.
+inline constexpr double projection_pivot = .32;
+
 struct ViewPoint {
     double x;
     double y;
     double forward;
 };
 
-// Lift each point of the horizontal hyperboloid along a perpendicular H³
-// geodesic. The stored height is the vertical hyperboloid coordinate. A boost
-// along that geodesic brings the eye to the origin before Klein projection.
-inline ViewPoint project_for_camera(const Vec& point, double relative_height, double eye_altitude = 0) {
-    const double eye_y = eye_altitude*edge_length;
-    const double eye_time = std::hypot(1.0, eye_y);
-    const double delta = relative_height*edge_length;
-    const double vertex_y = eye_y+delta;
-    const double vertex_time = std::hypot(1.0, vertex_y);
-    // Rationalize the signed difference when the two large terms have the same sign.
-    const double difference = eye_y*vertex_y > 0
-        ? delta*(vertex_y+eye_y)/(eye_time*vertex_y+eye_y*vertex_time)
-        : eye_time*vertex_y-eye_y*vertex_time;
-    const double radial = (point[1]*point[1]+point[2]*point[2])/(point[0]+1);
-    const double time = std::hypot(1.0, difference)/vertex_time+eye_time*radial;
-    const double scale = 1/(time*edge_length);
-    return {scale*point[1], scale*(difference/vertex_time-eye_y*radial), scale*point[2]};
+inline ViewPoint project_for_camera(const Vec& point, double relative_height) {
+    const double scale = 2 / (1 + point[0]);
+    return {scale*point[1]/edge_length,
+        scale*(relative_height+projection_pivot)-projection_pivot,
+        scale*point[2]/edge_length};
 }
 
 class CameraRay {
 public:
-    CameraRay(double pitch, double eye_altitude = 0)
-        : forward_(std::cos(pitch)), rise_(std::sin(pitch)), eye_y_(eye_altitude*edge_length),
-          eye_time_(std::hypot(1.0, eye_y_)), vertical_speed_(eye_time_*rise_) {}
+    explicit CameraRay(double pitch)
+        : rise_(std::sin(pitch)), radial_rate_(.5*edge_length*std::cos(pitch)) {}
 
-    // The parameter is tanh of half the optical distance in curvature units.
-    // The horizontal tiling measures face crossings in tanh of base-plane distance.
-    double face_parameter(double tangent) const {
-        if (forward_ <= tolerance) return infinity;
-        const double a = forward_-tangent*eye_y_*rise_;
-        const double b = tangent*eye_time_;
-        if (a <= b) return infinity;
-        return b/(a+std::sqrt((a-b)*(a+b)));
+    // A horizontal face crossing is measured first in tanh(horizontal distance).
+    double face_parameter(double tanh_distance) const {
+        return tanh_distance / (radial_rate_*(1 + std::sqrt((1-tanh_distance)*(1+tanh_distance))));
+    }
+
+    double horizontal_distance(double parameter) const {
+        return 2*std::atanh(radial_rate_*parameter)/edge_length;
+    }
+
+    double height(double parameter) const {
+        const double radial = radial_rate_*parameter;
+        return (rise_*parameter + projection_pivot*radial*radial) / ((1-radial)*(1+radial));
     }
 
     double layer_parameter(double relative_layer, int step, double start) const {
-        const double delta = relative_layer*edge_length;
-        const double quadratic = 2*eye_y_+delta;
-        const double linear = 2*vertical_speed_;
-        double earliest = infinity;
+        const double curvature = (projection_pivot+relative_layer)*radial_rate_*radial_rate_;
+        double earliest = std::numeric_limits<double>::infinity();
         const auto consider = [&](double parameter) {
-            if (parameter < start-tolerance || parameter >= 1) return;
-            if (step*(2*quadratic*parameter+linear) <= tolerance) return;
+            constexpr double tolerance = 1e-9;
+            if (parameter < start-tolerance || radial_rate_*parameter >= 1) return;
+            // The quadratic's derivative has the same sign as the ray's
+            // vertical derivative at the intersection. A tangent is not a crossing.
+            if (step*(rise_+2*curvature*parameter) <= tolerance) return;
             earliest = std::min(earliest, std::max(start, parameter));
         };
-        if (std::abs(quadratic) < tolerance) {
-            if (std::abs(linear) > tolerance) consider(delta/linear);
+
+        if (std::abs(curvature) < 1e-12) {
+            if (std::abs(rise_) > 1e-12) consider(relative_layer/rise_);
         } else {
-            const double discriminant = linear*linear+4*quadratic*delta;
+            const double discriminant = rise_*rise_ + 4*curvature*relative_layer;
             if (discriminant > 0) {
-                const double root = -.5*(linear+std::copysign(std::sqrt(discriminant), linear));
-                consider(root/quadratic);
-                consider(-delta/root);
+                const double q = -.5*(rise_ + std::copysign(std::sqrt(discriminant), rise_));
+                consider(q/curvature);
+                consider(-relative_layer/q);
             }
         }
         return earliest;
     }
 
-    double world_distance(double parameter) const {
-        const double rest = 1-parameter;
-        const double time = eye_time_*rest*rest+2*parameter*(eye_time_+eye_y_*rise_);
-        const double horizontal = 2*parameter*forward_/time;
-        const double vertical = 2*parameter*(eye_y_*parameter+vertical_speed_)/(rest*(1+parameter));
-        return horizontal < 1 ? std::hypot(std::atanh(horizontal), vertical)/edge_length : infinity;
-    }
-
-    bool can_return_to_eye_height(double parameter) const {
-        return eye_y_*(eye_y_*parameter+vertical_speed_) < 0 && eye_y_*(eye_y_+vertical_speed_) > 0;
-    }
-
 private:
-    static constexpr double infinity = std::numeric_limits<double>::infinity();
-    static constexpr double tolerance = 1e-12;
-    double forward_;
     double rise_;
-    double eye_y_;
-    double eye_time_;
-    double vertical_speed_;
+    double radial_rate_;
 };
 
 }  // namespace hc

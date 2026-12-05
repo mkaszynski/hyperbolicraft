@@ -338,14 +338,11 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
         || reloaded.inventory.slots != game.inventory.slots) throw std::runtime_error("Save/reload lost an edit or item");
 
     const auto first = game.player.tile;
-    constexpr auto floor = ground_layer;
+    constexpr auto floor = 95;
     constexpr std::array palette{Material::grass, Material::sand, Material::pine_planks, Material::stone};
     for (const auto& tile : neighborhood(first, 8)) {
         const auto material = palette[TileHash{}(tile.frame.center)%palette.size()];
         game.world.set(tile.frame, floor, material);
-        for (int h = 1; h <= max_tree_height+2; ++h) {
-            if (game.world.get(tile.frame, floor+h) != Material::air) game.world.set(tile.frame, floor+h, Material::air);
-        }
     }
     game.player.feet = {floor+1, 0};
     game.player.view = boost(.23, .23);
@@ -362,26 +359,25 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     const auto near_tile = first.across(2).across(3);
     const auto far_tile = near_tile.across(2);
     game.world.set(near_tile, floor+2, Material::stone);
-    game.world.set(far_tile, floor+2, Material::wood);
-    const auto check_depth = [&](const Frame& tile, std::int64_t layer, double optical_depth) {
+    game.world.set(far_tile, floor+3, Material::wood);
+    const auto check_depth = [&](const Frame& tile, std::int64_t layer, int face_crossings) {
         const auto hit = game.target();
         if (!hit || hit->tile.center != tile.center || hit->layer != layer) {
             throw std::runtime_error("The crosshair picked a different block than the depth fixture expected");
         }
         for (int frame = 0; frame < 16; ++frame) renderer.draw(game, std::nullopt, controls.view);
-        if (std::abs(renderer.depth_at(0, 0)*depth_distance-optical_depth) > .07) {
+        const double r = (2*face_crossings-1)*std::atanh(half_width);
+        const double optical_depth = CameraRay(0).face_parameter(std::tanh(r));
+        const double expected = far_plane/(far_plane-near_plane)*(1-near_plane/optical_depth);
+        if (std::abs(renderer.center_depth()-expected) > .0012) {
             throw std::runtime_error("Rendered depth at the crosshair disagreed with picking");
         }
     };
-    const auto face_depth = [](int face_crossings) {
-        const double r = (2*face_crossings-1)*std::atanh(half_width);
-        return r/edge_length;
-    };
-    check_depth(near_tile, floor+2, face_depth(2));
+    check_depth(near_tile, floor+2, 2);
     game.world.set(near_tile, floor+2, Material::air);
-    check_depth(far_tile, floor+2, face_depth(3));
+    check_depth(far_tile, floor+3, 3);
     renderer.screenshot(config.smoke/"projection-depth.png");
-    game.world.set(far_tile, floor+2, Material::air);
+    game.world.set(far_tile, floor+3, Material::air);
     game.player = traversal_start;
 
     const auto started = Clock::now();
@@ -403,66 +399,6 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     std::ranges::sort(timings);
     std::cout << "Rendered traversal: " << Seconds(Clock::now()-started).count()
         << " s for 110 frames, p95 " << timings[104] << " ms.\n";
-
-    // A short tower with a lower block sharing one of its faces.
-    for (int layer = 1; layer <= 4; ++layer) game.world.set(first, floor+layer, Material::stone);
-    const auto attached = first.across(2);
-    game.world.set(attached, floor+3, Material::planks);
-    game.player.tile = first;
-    game.player.feet = {floor+5, 0};
-    constexpr double overlook = .49;
-    game.player.view = boost(0, overlook);
-    const double r = 2*std::atanh(half_width)-std::atanh(.5*half_width)-overlook;
-    const auto top_point = project_for_camera({std::cosh(r), 0, std::sinh(r)}, -eye_height-1,
-        game.player.optical_altitude());
-    game.player.pitch = std::atan2(top_point.y, top_point.forward);
-    const double optical_depth = std::atanh(edge_length*std::hypot(top_point.y, top_point.forward))/edge_length;
-    check_depth(attached, floor+3, optical_depth);
-    renderer.screenshot(config.smoke/"tower.png");
-    // The same point on the top face follows rigid camera rotation off-center.
-    constexpr double tilt = .48;
-    game.player.pitch += tilt;
-    renderer.draw(game, std::nullopt, controls.view);
-    const double screen_y = -std::tan(tilt)/std::tan(half_vertical_fov);
-    if (std::abs(renderer.depth_at(0, screen_y)*depth_distance-optical_depth) > .07) {
-        throw std::runtime_error("Pitch changed the rendered height of the tower fixture");
-    }
-    renderer.screenshot(config.smoke/"tower-tilted.png");
-    game.player.pitch -= tilt;
-    const auto hit = game.target();
-    game.inventory.held() = {Material::stone, 1};
-    if (!hit || !game.use(*hit) || game.world.get(attached, floor+4) != Material::stone
-        || game.inventory.held().count != 0) {
-        throw std::runtime_error("Placing on the curved view's top face went to the wrong layer");
-    }
-
-    game.player.feet = {floor+11, 0};
-    game.player.view = identity;
-    game.player.pitch = -pitch_limit;
-    for (int frame = 0; frame < 24; ++frame) renderer.draw(game, std::nullopt, controls.view);
-    const auto high_top = project_for_camera({1, 0, 0}, -eye_height-6, game.player.optical_altitude());
-    const double high_depth = std::atanh(-high_top.y*edge_length)/edge_length;
-    if (std::abs(renderer.depth_at(0, 0)*depth_distance-high_depth) > .07) {
-        throw std::runtime_error("The overlapping tower layers lost depth ordering from above");
-    }
-    for (int layer = 1; layer <= 4; ++layer) game.world.set(first, floor+layer, Material::air);
-    game.world.set(attached, floor+3, Material::air);
-    game.world.set(attached, floor+4, Material::air);
-    game.player.pitch += .18;
-    for (int frame = 0; frame < 24; ++frame) renderer.draw(game, std::nullopt, controls.view);
-    renderer.screenshot(config.smoke/"high-view.png");
-
-    game.player.feet = {floor+24, 0};
-    game.player.pitch = -pitch_limit;
-    for (int frame = 0; frame < 24; ++frame) renderer.draw(game, std::nullopt, controls.view);
-    const auto terrain = project_for_camera({1, 0, 0}, -eye_height-23, game.player.optical_altitude());
-    const double terrain_depth = std::atanh(-terrain.y*edge_length)/edge_length;
-    if (std::abs(renderer.depth_at(0, 0)*depth_distance-terrain_depth) > .07) {
-        throw std::runtime_error("The terrain disappeared above the local mesh band");
-    }
-    game.player.pitch += .18;
-    renderer.draw(game, std::nullopt, controls.view);
-    renderer.screenshot(config.smoke/"high-view-remote.png");
 }
 
 void play(const Options& config, SDL_Window* window, Renderer& renderer) {

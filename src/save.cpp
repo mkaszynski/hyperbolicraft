@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <sys/file.h>
@@ -66,7 +67,7 @@ void write_stack(std::ostream& stream, Stack stack) {
 bool valid_pose(const Player& player) {
     if (player.feet.layer <= -height_limit || player.feet.layer >= height_limit
         || !(player.feet.fraction >= 0 && player.feet.fraction < 1)
-        || !std::isfinite(player.pitch) || std::abs(player.pitch) > pitch_limit
+        || !std::isfinite(player.pitch) || std::abs(player.pitch) > std::numbers::pi/2
         || !std::isfinite(player.vertical_speed) || std::abs(player.vertical_speed) > 36.1) return false;
     for (const auto& row : player.view) {
         for (double value : row) if (!std::isfinite(value) || std::abs(value) > 4) return false;
@@ -141,6 +142,8 @@ Game load_game(const std::filesystem::path& path, std::uint64_t seed) {
         for (double& value : row) require(static_cast<bool>(input >> value));
     }
     require(valid_pose(player));
+    // A newer camera could save a pitch all the way to vertical.
+    player.pitch = std::clamp(player.pitch, -pitch_limit, pitch_limit);
 
     auto& inventory = game.inventory;
     unsigned station{};
