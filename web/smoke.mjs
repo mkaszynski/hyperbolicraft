@@ -189,8 +189,11 @@ async function touchCheck() {
     await ready(page, () => window.hyperbolicraftState.cursor === 4);
     await tap(slots.firstSlot);
     await ready(page, () => window.hyperbolicraftState.held === 4 && window.hyperbolicraftState.cursor === 0);
-    await tap(slots.firstSlot);
-    await tap(slots.firstSlot);
+    // Queue all four input events together so automation overhead can't widen the gesture.
+    await Promise.all([
+      gesture('touchStart', [{ ...slots.firstSlot, id: 4 }]), gesture('touchEnd', []),
+      gesture('touchStart', [{ ...slots.firstSlot, id: 5 }]), gesture('touchEnd', []),
+    ]);
     await ready(page, () => window.hyperbolicraftState.held === 2 && window.hyperbolicraftState.cursor === 2);
     await page.screenshot({ path: `${output}/touch-inventory.png` });
     await tap(points.inventory);

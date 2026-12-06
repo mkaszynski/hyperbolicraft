@@ -229,7 +229,9 @@ void finger_event(Game& game, const Renderer& renderer, Controls& controls,
     controls.mobile.set_viewport(width, height);
     const TouchPoint2 point{finger.x*width, finger.y*height};
     const auto control = controls.mobile.layout().hit_test(point);
-    const double now = Seconds(Clock::now().time_since_epoch()).count();
+    const auto ticks = SDL_GetTicks64();
+    const auto age = static_cast<Uint32>(ticks) - finger.timestamp;
+    const double now = static_cast<double>(ticks - std::min<Uint64>(ticks, age))/1000.0;
     if (finger.type == SDL_FINGERDOWN) {
         if (control == MobileControl::menu || (control == MobileControl::inventory && !controls.view.paused)) {
             controls.mobile.begin_play_touch(finger.fingerId, point);
@@ -575,7 +577,7 @@ struct Session {
                 use_target(game, controls);
             }
             if (game.inventory_open) {
-                const double seconds = Seconds(now.time_since_epoch()).count();
+                const double seconds = static_cast<double>(SDL_GetTicks64())/1000.0;
                 inventory_touch(game, window, renderer, controls, controls.mobile.poll_inventory_click(seconds));
             }
         }
