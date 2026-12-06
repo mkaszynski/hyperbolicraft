@@ -1,6 +1,10 @@
 # Hyperbolicraft
 
-A native C++20 block game set in a hyperbolic horizontal plane with ordinary vertical layers. Each horizontal corner joins five square blocks on every level. Explore a seeded forest, mine materials, craft tools, and build on any level.
+A C++20 block game set in a hyperbolic horizontal plane with ordinary vertical layers. Each horizontal corner joins five square blocks on every level. Explore a seeded forest, mine materials, craft tools, and build on any level.
+
+[Play Hyperbolicraft in your browser](https://mkaszynski.github.io/hyperbolicraft/)
+
+The browser game runs on WebGL 2 and supports keyboard and mouse or direct touch. It opens a fresh world on each reload. The native game saves worlds locally.
 
 ## Build and play
 
@@ -26,14 +30,19 @@ The game autosaves every 20 seconds and saves on exit. New worlds default to `hy
 | --- | --- |
 | WASD and mouse | Move and look |
 | Space | Jump or swim upward |
-| Left Shift | Sprint |
+| Shift | Sneak, lower the view, and stay on ledges |
+| R | Sprint |
 | Hold left mouse button | Mine the highlighted block |
 | Right mouse button | Place the selected block or use a crafting table or furnace |
 | 1–9 or mouse wheel | Select a hotbar slot |
 | T or E | Inventory and 2×2 hand crafting |
 | Left or right click in inventory | Move stacks or split and place single items |
-| Esc, then Q | Pause, save, and quit |
+| Esc | Pause. On desktop, press Q while paused to save and quit |
 | F1 / F3 | Toggle controls / diagnostics |
+
+### Touch controls
+
+The left joystick moves and the right joystick looks. The beveled buttons provide jump, sneak, sprint, mine, place or use, inventory, and pause. Tap a hotbar slot to select it. In inventory, tap to move a stack, drag between slots, or double-tap for the right-click action. The active input switches when you use touch, the keyboard, or a mouse. These controls are adapted from Hypercraft's C++ touch layout.
 
 Craft four planks from one log. Stack two planks vertically to make sticks, or arrange four planks in a square to make a crafting table. Place it and right click to open the 3×3 grid. For a pickaxe, fill the top row with the head material and put a stick in each of the two remaining center slots. Eight stone around an empty center make a furnace. The furnace takes one ore and one coal per ingot.
 
@@ -50,6 +59,27 @@ The camera uses a centered Poincaré disk for the horizontal plane. Its local sc
 The outlines, clipping planes, and picking ray use the same projection. The ray follows a horizontal geodesic and solves vertical intersections analytically, including when a shallow aim crosses the same height twice.
 
 Horizontal wall contacts remove the component of movement that enters the block, so the player can slide along a wall even while moving diagonally toward it. Vertical movement uses Hypercraft's gravity of 36 blocks per second squared and a 1.5-block jump.
+
+## Build the browser game
+
+Use Emscripten 4.0.12, CMake, Ninja, Node.js, Boost headers, and DejaVu Sans. On Ubuntu install `libboost-dev`, `fontconfig`, and `fonts-dejavu-core`. For other installations, set `HC_BOOST_INCLUDE` to the directory containing `boost/` and `HC_WEB_FONT` to the path of `DejaVuSans.ttf`.
+
+```sh
+./web/build.sh
+python3 -m http.server --bind 127.0.0.1 --directory build-wasm/site 8000
+```
+
+Open `http://127.0.0.1:8000/`. The build runs the shared C++ core tests in Node. Both executables use the same terrain, projection, gameplay, and HUD code. The browser build uses Boost for exact integers and the native build uses GMP. The core tests check both against the same world fingerprint.
+
+The Pages workflow publishes the tested bundle from `main`. The page resolves the current deployment through `version.json` and loads its JavaScript, WebAssembly, and data from that commit's release directory. Font and texture notices ship with the bundle in `licenses/`.
+
+To exercise desktop and mobile play using a headless browser, run:
+
+```sh
+npm --prefix web ci
+web/node_modules/.bin/playwright-core install chromium
+node web/smoke.mjs build-wasm/site
+```
 
 For background on numerical precision and discrete world addressing, see [Generating Tree Structures for Hyperbolic Tessellations](https://arxiv.org/abs/2111.12040) and [Hyperbolic Geometry on a Hyperboloid](https://dl.tufts.edu/concern/pdfs/bk128p14r).
 

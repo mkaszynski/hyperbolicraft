@@ -1,5 +1,9 @@
+#include "game.hpp"
+#ifndef __EMSCRIPTEN__
 #include "save.hpp"
+#endif
 #include "render_distance.hpp"
+#include "mobile_touch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -52,24 +56,46 @@ void topology() {
 
     const auto far = straight(500);
     check(valid_frame(far) && far.center != root.center, "Far tile identity remains exact");
-    check(mpz_sizeinbase(far.center[0].a.get_mpz_t(), 2) > 400, "Far addresses exceed machine precision");
+    Integer precision_limit = 1;
+    for (int i = 0; i < 400; ++i) precision_limit *= 2;
+    check(far.center[0].a > precision_limit || far.center[0].a < -precision_limit, "Far addresses exceed machine precision");
     check(around_corner(far).center == far.center, "Five-tile loop closes after a long journey");
     check(parent(far).center == parent(around_corner(far)).center, "Parent is independent of approach");
     const auto map = neighborhood(root, 5);
     const auto unique = std::ranges::count_if(map, [&](const auto& n) { return n.frame.center == root.center; });
     check(unique == 1 && map.size() > 70 && map.size() < 300, "Local streaming graph is deduplicated");
+
+    Neighborhood staged(root);
+    for (int radius = 1; radius <= 5; ++radius) {
+        while (!staged.ready(radius)) staged.advance(radius, 3);
+    }
+    check(staged.tiles().size() == map.size(), "Incremental streaming exposes the same number of tiles");
+    for (std::size_t i = 0; i < map.size(); ++i) {
+        check(staged.tiles()[i].frame == map[i].frame && staged.tiles()[i].local == map[i].local,
+            "Incremental streaming preserves tile order and frames");
+    }
+
+    auto parity = TileHash{}(far.center);
+    World world(539589);
+    for (const auto& tile : map) {
+        parity = mix(parity ^ TileHash{}(tile.frame.center));
+        for (auto y = ground_layer-4; y <= ground_layer+6; ++y) {
+            parity = mix(parity ^ static_cast<unsigned>(world.get(tile.frame, y)));
+        }
+    }
+    check(parity == 16321299651108446004ULL, "Native and Wasm generate the same exact seeded terrain");
 }
 
 void camera_projection() {
     constexpr double step = 1e-5;
     for (const double r : {0.0, .5, 1.5, 3.0, 6.0, 8.0}) {
         const Vec origin{1, 0, 0};
-        const auto frame = boost(0, r);
+        const auto frame = hc::boost(0, r);
         const auto point = transform_point(frame, origin);
         const auto center = project_for_camera(point, -projection_pivot);
         const auto sideways = project_for_camera(transform_point(frame, {std::cosh(step*edge_length),
             std::sinh(step*edge_length), 0}), -projection_pivot);
-        const auto forward = project_for_camera(transform_point(boost(0, r+step*edge_length), origin), -projection_pivot);
+        const auto forward = project_for_camera(transform_point(hc::boost(0, r+step*edge_length), origin), -projection_pivot);
         const auto higher = project_for_camera(point, -projection_pivot+step);
         const double width = sideways.x-center.x;
         check(width > 0 && std::abs((forward.forward-center.forward)/width-1) < 2e-5,
@@ -135,9 +161,9 @@ void render_distance() {
     budget.observe(.032);
     check(budget.columns() < extended, "A slow frame streak promptly reduces distance");
 
-    const auto ahead = transform_point(boost(0, 6), {1, 0, 0});
-    const auto behind = transform_point(boost(0, -6), {1, 0, 0});
-    const auto side = transform_point(boost(6, 0), {1, 0, 0});
+    const auto ahead = transform_point(hc::boost(0, 6), {1, 0, 0});
+    const auto behind = transform_point(hc::boost(0, -6), {1, 0, 0});
+    const auto side = transform_point(hc::boost(6, 0), {1, 0, 0});
     const ViewCone cone(0, 1.6);
     check(cone.intersects(ahead, -2, 1), "A distant column in front stays visible");
     check(!cone.intersects(behind, -2, 1), "A column behind the player is culled");
@@ -298,7 +324,7 @@ void wall_slide() {
     const Frame root;
     const auto wall = root.across(0);
     for (int y = ground_layer+1; y <= ground_layer+3; ++y) game.world.set(wall, y, Material::stone);
-    game.player.view = compose(boost(.19, -.23), yaw(.65));
+    game.player.view = compose(hc::boost(.19, -.23), yaw(.65));
     const auto start = game.player.view[2][0];
     for (int step = 0; step < 13; ++step) game.tick({0, 1}, 1.0/120);
     check(game.player.tile.center == root.center && !game.intersects(game.player),
@@ -308,6 +334,68 @@ void wall_slide() {
     check(x > .17 && x < .30, "Slide removes the normal component while keeping sideways motion");
 }
 
+void sneaking() {
+    Game crouch(12);
+    Game walking(12);
+    constexpr std::int64_t platform = ground_layer+30;
+    for (auto* game : {&crouch, &walking}) {
+        game->player.feet = {platform+1, 0};
+        game->player.view = identity;
+        game->world.set(Frame{}, platform, Material::planks);
+    }
+    for (int step = 0; step < 4; ++step) {
+        crouch.tick({.right = 1, .sneak = true}, 1.0/120);
+        walking.tick({.right = 1}, 1.0/120);
+    }
+    check(crouch.player.sneaking && crouch.player.camera_height() == eye_height-sneak_eye_drop,
+        "Sneaking lowers the rendered and picking eye");
+    check(std::abs(std::asinh(crouch.player.view[1][0])/std::asinh(walking.player.view[1][0])-.35) < 1e-8,
+        "Sneaking uses Hypercraft's movement slowdown");
+    for (int step = 0; step < 160; ++step) crouch.tick({.right = 1, .sneak = true}, 1.0/120);
+    check(crouch.player.grounded && crouch.player.feet.layer == platform+1, "Sneaking holds a hyperbolic ledge");
+    for (int step = 0; step < 90; ++step) crouch.tick({.right = 1}, 1.0/120);
+    check(!crouch.player.sneaking && crouch.player.feet.layer < platform+1, "Releasing sneak restores walking off ledges");
+}
+
+void touch_controls() {
+    MobileTouchController touch;
+    for (const auto& [width, height] : {std::pair{390, 844}, std::pair{844, 390}, std::pair{550, 550}}) {
+        touch.set_viewport(width, height);
+        const auto& layout = touch.layout();
+        for (const auto button : {MobileControl::sprint, MobileControl::jump, MobileControl::sneak,
+                 MobileControl::mine, MobileControl::place, MobileControl::inventory, MobileControl::menu}) {
+            const auto& box = layout.buttons[static_cast<std::size_t>(button)];
+            check(box.x > 0 && box.y > 0 && box.x+box.width < width && box.y+box.height < height,
+                "Every touch action fits within each viewport");
+            check(layout.hit_test({box.x+box.width/2, box.y+box.height/2}) == button, "Buttons use their drawn hit areas");
+        }
+        const auto move = layout.move.center;
+        const auto look = layout.look.center;
+        touch.begin_play_touch(1, move);
+        touch.begin_play_touch(2, look);
+        touch.move_play_touch(1, {move.x, move.y-layout.move.radius});
+        touch.move_play_touch(2, {look.x+layout.look.radius, look.y});
+        check(touch.gameplay_input().forward_axis > .99F && touch.consume_look_delta(0.01F).x > 0,
+            "Movement and camera control accept independent fingers");
+        touch.end_play_touch(1);
+        check(touch.gameplay_input().forward_axis == 0 && touch.active(MobileControl::look), "Releasing one finger preserves the other");
+        touch.cancel_all_play_touches();
+        check(!touch.active(MobileControl::look), "Cancellation clears held input");
+    }
+    const TouchPoint2 first{150, 180}, second{250, 190};
+    touch.begin_inventory_touch(3, first, 1);
+    check(!touch.end_inventory_touch(3, first, 1.03), "A tap waits for a possible split gesture");
+    touch.begin_inventory_touch(4, first, 1.1);
+    const auto split = touch.end_inventory_touch(4, first, 1.13);
+    check(split && split->button == 2, "Double-tap dispatches one right click");
+    touch.begin_inventory_touch(5, first, 2);
+    const auto pickup = touch.move_inventory_touch(5, second);
+    check(pickup && pickup->x == first.x, "Drag picks up the source stack");
+    const auto drop = touch.end_inventory_touch(5, second, 2.2);
+    check(drop && drop->x == second.x, "Drag places the stack at the destination");
+}
+
+#ifndef __EMSCRIPTEN__
 void saves() {
     const auto folder = std::filesystem::temp_directory_path()
         / ("hyperbolicraft-test-" + std::to_string(std::filesystem::file_time_type::clock::now().time_since_epoch().count()));
@@ -360,6 +448,7 @@ void saves() {
         "Flattening an old save preserves edits");
     std::filesystem::remove_all(folder);
 }
+#endif
 
 }  // namespace
 
@@ -372,7 +461,11 @@ int main() {
         crafting();
         play();
         wall_slide();
+        sneaking();
+        touch_controls();
+#ifndef __EMSCRIPTEN__
         saves();
+#endif
         std::cout << "Topology, terrain, crafting, collision, targeting and persistence passed.\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

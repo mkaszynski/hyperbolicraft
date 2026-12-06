@@ -1,6 +1,7 @@
 #pragma once
 
 #include "game.hpp"
+#include "mobile_touch.hpp"
 
 #include <SDL.h>
 #include <filesystem>
@@ -17,7 +18,7 @@ struct InputView {
     bool show_help{};
     bool diagnostics{};
     bool browser{};
-    bool touch{};
+    const MobileTouchController* touch{};
 };
 
 enum class SlotKind { none, storage, crafting, output };

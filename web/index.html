@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#192c26">
+  <title>Hyperbolicraft</title>
+  <link rel="icon" href="grass.png">
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #192c26; }
+    * { box-sizing: border-box; }
+    body { margin: 0; overflow: hidden; overscroll-behavior: none; }
+    canvas { display: block; width: 100%; height: 100dvh; outline: none; touch-action: none; }
+    main { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center;
+      gap: 1rem; padding: 1.5rem; text-align: center; background: #192c26eb; color: #fafcf3; }
+    main[hidden] { display: none; }
+    h1 { margin: 0; font-size: clamp(1.8rem, 7vw, 3.4rem); }
+    p { margin: 0; max-width: 30rem; }
+    button { background: #bdd989; color: #1b2d22; min-height: 48px; min-width: 120px;
+      border: 1px solid #d6e9ab; border-radius: 4px; font: 700 1rem system-ui; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    button:focus-visible { outline: 2px solid #fafcf3; outline-offset: 4px; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" tabindex="0" aria-label="Hyperbolicraft game"></canvas>
+  <main id="launch">
+    <h1>Hyperbolicraft</h1>
+    <p id="status" role="status" aria-live="polite">Loading the world…</p>
+    <button id="play" type="button" disabled>Play</button>
+    <noscript>Enable JavaScript and WebAssembly to play in the browser.</noscript>
+  </main>
+  <script type="module">
+    try {
+      const response = await fetch(`version.json?request=${Date.now()}`, { cache: 'no-store' });
+      if (!response.ok) throw new Error('The release could not be loaded.');
+      const { commit } = await response.json();
+      if (typeof commit !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(commit)) throw new Error('Invalid release version.');
+      const { boot } = await import(`./releases/${commit}/boot.mjs`);
+      boot(commit);
+    } catch (error) {
+      document.getElementById('status').textContent = error.message;
+      const play = document.getElementById('play');
+      play.textContent = 'Retry';
+      play.disabled = false;
+      play.onclick = () => location.reload();
+    }
+  </script>
+</body>
+</html>

@@ -7,6 +7,7 @@
 namespace hc {
 
 inline constexpr double eye_height = 1.62;
+inline constexpr double sneak_eye_drop = 0.45;
 inline constexpr double pitch_limit = 1.54;
 inline constexpr double body_height = 1.75;
 inline constexpr double reach = 5.7;
@@ -27,6 +28,9 @@ struct Player {
     double pitch{};
     double vertical_speed{};
     bool grounded{};
+    bool sneaking{};
+
+    double camera_height() const { return eye_height - (sneaking ? sneak_eye_drop : 0); }
 };
 
 struct Move {
@@ -34,6 +38,7 @@ struct Move {
     double forward{};
     bool jump{};
     bool sprint{};
+    bool sneak{};
 };
 
 struct Hit {
@@ -64,7 +69,8 @@ public:
 
 private:
     std::optional<std::array<double, 2>> collision(const Player& candidate);
-    void move_horizontally(double right, double forward);
+    bool supported(const Player& candidate);
+    void move_horizontally(double right, double forward, bool stay_supported);
 };
 
 }  // namespace hc

@@ -1,4 +1,5 @@
 #include "render.hpp"
+#include "mobile_touch_overlay.hpp"
 #include "render_distance.hpp"
 
 #define GL_GLEXT_PROTOTYPES
@@ -36,11 +37,7 @@ constexpr int atlas_height = 18;
 constexpr int atlas_stride = 18;
 constexpr int tile_pixels = 16;
 constexpr int initial_view_steps = 5;
-#ifdef __EMSCRIPTEN__
-constexpr int maximum_view_steps = 9;
-#else
 constexpr int maximum_view_steps = 10;
-#endif
 constexpr int mesh_columns_per_frame = 96;
 constexpr std::size_t mesh_cache_limit = 6500;
 constexpr std::size_t mesh_byte_limit = 64 * 1024 * 1024;
@@ -414,16 +411,20 @@ GLuint screen_program() {
 uniform mat4 projection;
 attribute vec3 vertex;
 attribute vec2 tex_coord;
+attribute vec4 color;
 varying vec2 uv;
+varying vec4 shade;
 void main() {
     gl_Position = projection * vec4(vertex, 1.0);
     uv = tex_coord;
+    shade = color;
 }
 )shader", R"shader(
 uniform sampler2D image;
 uniform vec4 tint;
 varying vec2 uv;
-void main() { gl_FragColor = texture2D(image, uv) * tint; }
+varying vec4 shade;
+void main() { gl_FragColor = texture2D(image, uv) * tint * shade; }
 )shader");
 }
 
@@ -714,6 +715,8 @@ struct Renderer::Data {
         glBindBuffer(GL_ARRAY_BUFFER, screen_buffer);
         glEnableVertexAttribArray(0);
         glEnableVertexAttribArray(1);
+        glDisableVertexAttribArray(2);
+        glVertexAttrib4f(2, 1, 1, 1, 1);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(ScreenVertex), nullptr);
         glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(ScreenVertex), reinterpret_cast<const void*>(offsetof(ScreenVertex, u)));
     }
@@ -744,7 +747,6 @@ struct Renderer::Data {
             if (!raw) return;
             auto* surface = SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_RGBA32, 0);
             SDL_FreeSurface(raw);
-            if (!surface) return;
             if (!surface) return;
             const Text value{upload_texture(surface->w, surface->h, surface->pixels, true),
                 surface->w, surface->h};
@@ -785,7 +787,7 @@ struct Renderer::Data {
     void world(Game& game, const std::optional<Hit>& hit) {
         const auto observer = update_view(game.player);
         const double aspect = static_cast<double>(width)/height;
-        const double eye = game.player.feet.relative_to(view.level)+eye_height;
+        const double eye = game.player.feet.relative_to(view.level)+game.player.camera_height();
         stream(game, observer, eye, aspect);
         const ViewCone cone(game.player.pitch, aspect);
         drawn_columns = 0;
@@ -858,7 +860,7 @@ struct Renderer::Data {
             if (const auto selected = view.indices.find(hit->tile.center); selected != view.indices.end()) {
                 const bool water = hit->material == Material::water;
                 const double lower = static_cast<double>(hit->layer-view.level)
-                    - game.player.feet.relative_to(view.level)-eye_height;
+                    - eye;
                 const double upper = lower+(water ? .84 : 1);
                 const auto model = compose(observer, offsets()[selected->second].local);
                 constexpr std::array endpoints{std::array{0.0, 0.0}, std::array{1.0, 0.0},
@@ -891,6 +893,23 @@ struct Renderer::Data {
         }
     }
 
+    void draw_touch(const MobileTouchController& touch, bool in_world) {
+        const auto& controls = touch.layout();
+        const auto mesh = touch_overlay(touch, in_world);
+        begin_screen({2.0F/controls.width,0,0,0, 0,-2.0F/controls.height,0,0, 0,0,-1,0, -1,1,0,1});
+        glBindTexture(GL_TEXTURE_2D, white);
+        glUniform4f(screen_tint, 1, 1, 1, 1);
+        glDisableVertexAttribArray(1);
+        glVertexAttrib2f(1, 0, 0);
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(TouchVertex), nullptr);
+        glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(TouchVertex),
+            reinterpret_cast<const void*>(offsetof(TouchVertex, color)));
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(mesh.size()*sizeof(TouchVertex)), mesh.data(), GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(mesh.size()));
+        glDisableVertexAttribArray(2);
+    }
+
     void hud(const Game& game, const std::optional<Hit>& target, InputView input) {
         glDisable(GL_DEPTH_TEST);
         glEnable(GL_BLEND);
@@ -921,11 +940,11 @@ struct Renderer::Data {
                     fill({mid_x-21, mid_y+18, static_cast<int>(42*input.mining), 2}, .79F, .88F, .55F);
                 }
             }
-            if (input.show_help) {
+            if (input.show_help && !input.touch) {
                 fill({19, 19, 332, 77}, .10F, .17F, .15F, .86F);
                 text("Hyperbolicraft", 30, 23, true);
                 text("WASD  Move   ·   Space  Jump   ·   T  Craft", 31, 53);
-                text("Hold left  Mine   ·   Right  Place or use", 31, 72);
+                text("Left  Mine   ·   Right  Use   ·   Shift  Sneak", 31, 72);
             }
             if (input.diagnostics) {
                 const std::string details = "Y " + std::to_string(game.player.feet.layer)
@@ -939,8 +958,10 @@ struct Renderer::Data {
             if (input.paused) {
                 fill({0, 0, ui_width, ui_height}, .10F, .16F, .13F, .68F);
                 text("Paused", mid_x, mid_y-48, true, true);
-                text(input.browser ? "Resume to keep playing" : "Esc  Resume     Q  Save and quit", mid_x, mid_y, false, true);
+                text(input.touch ? "Tap the menu button to resume" :
+                    (input.browser ? "Click to resume" : "Esc  Resume     Q  Save and quit"), mid_x, mid_y, false, true);
             }
+            if (input.touch) draw_touch(*input.touch, !input.paused);
             return;
         }
 
@@ -959,7 +980,8 @@ struct Renderer::Data {
         slot(controls.output, game.inventory.result(), controls.output.contains(input.mouse_x, input.mouse_y));
         text(station == Station::furnace ? "Ore then coal" : (input.touch ? "Tap  Move" : "Left click  Move"),
             panel.x+300, panel.y+70);
-        text(input.touch ? "Hold  Split" : "Right click  Split", panel.x+300, panel.y+94);
+        text(input.touch ? "Double tap  Split" : "Right click  Split", panel.x+300, panel.y+94);
+        if (input.touch) text("Drag  Move between slots", panel.x+300, panel.y+118);
         if (!input.touch) text("T  Return to world", panel.x+300, panel.y+118);
         text("Inventory", panel.x+35, panel.y+190);
         Stack hovered{};
@@ -975,6 +997,7 @@ struct Renderer::Data {
         if (controls.output.contains(input.mouse_x, input.mouse_y)) hovered = game.inventory.result();
         if (hovered.count) text(material_name(hovered.item), panel.x+34, panel.y+421);
         icon(game.inventory.cursor, {input.mouse_x-18, input.mouse_y-18, 36, 36});
+        if (input.touch) draw_touch(*input.touch, false);
     }
 };
 
@@ -995,9 +1018,12 @@ void Renderer::draw(Game& game, const std::optional<Hit>& target, const InputVie
     auto& renderer = *data_;
     SDL_GL_GetDrawableSize(renderer.window, &renderer.width, &renderer.height);
     if (!renderer.width || !renderer.height) return;
-    const double ui_scale = input.browser ? std::min({1.0, renderer.width/540.0, renderer.height/464.0}) : 1.0;
-    renderer.hud_width = static_cast<int>(renderer.width/ui_scale);
-    renderer.hud_height = static_cast<int>(renderer.height/ui_scale);
+    int logical_width{}, logical_height{};
+    SDL_GetWindowSize(renderer.window, &logical_width, &logical_height);
+    if (!logical_width || !logical_height) return;
+    const double ui_scale = std::min({1.0, logical_width/540.0, logical_height/464.0});
+    renderer.hud_width = static_cast<int>(logical_width/ui_scale);
+    renderer.hud_height = static_cast<int>(logical_height/ui_scale);
     glViewport(0, 0, renderer.width, renderer.height);
     glClearColor(sky[0], sky[1], sky[2], 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);

@@ -1,9 +1,13 @@
 #include "render.hpp"
 #include "render_distance.hpp"
-#include "save.hpp"
 
 #include <SDL_ttf.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#else
+#include "save.hpp"
 #include <fontconfig/fontconfig.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -21,6 +25,19 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Seconds = std::chrono::duration<double>;
 
+constexpr std::uint64_t default_seed = 539589;
+
+#ifdef __EMSCRIPTEN__
+EM_JS(void, report_capture, (bool wanted), { Module.onCapture?.(Boolean(wanted)); });
+EM_JS(void, report_error, (const char* message), { Module.onGameError?.(UTF8ToString(message)); });
+EM_JS(void, report_frame, (int columns, bool paused, bool inventory, bool touch, int selected, bool sneaking,
+    double height, double pitch, double x, double z, unsigned tile, int edits, int cursor, int held, int station, int output), {
+    Module.onGameFrame?.({ columns, paused: !!paused, inventory: !!inventory, touch: !!touch, selected,
+        sneaking: !!sneaking, height, pitch, x, z, tile: tile >>> 0, edits, cursor, held, station, output });
+});
+#endif
+
+#ifndef __EMSCRIPTEN__
 std::filesystem::path default_world() {
     const std::filesystem::path legacy = "worlds/main.hcraft";
     if (std::filesystem::exists(legacy)) return legacy;
@@ -34,7 +51,7 @@ std::filesystem::path default_world() {
 }
 
 struct Options {
-    std::uint64_t seed{539589};
+    std::uint64_t seed{default_seed};
     std::filesystem::path save{default_world()};
     std::filesystem::path smoke;
 };
@@ -64,8 +81,12 @@ Options options(int argc, char** argv) {
     }
     return result;
 }
+#endif
 
 std::filesystem::path assets() {
+#ifdef __EMSCRIPTEN__
+    return "/assets";
+#else
     const std::unique_ptr<char, decltype(&SDL_free)> base(SDL_GetBasePath(), SDL_free);
     if (!base) throw std::runtime_error(SDL_GetError());
     const auto directory = std::filesystem::path(base.get());
@@ -73,6 +94,7 @@ std::filesystem::path assets() {
         if (std::filesystem::exists(path/"grass.png")) return path;
     }
     throw std::runtime_error("Hyperbolicraft textures could not be found beside the executable");
+#endif
 }
 
 struct Desktop {
@@ -81,15 +103,28 @@ struct Desktop {
 
     bool init(bool test) {
         SDL_SetMainReady();
+        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+        SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+#ifdef __EMSCRIPTEN__
+        SDL_SetHint(SDL_HINT_EMSCRIPTEN_KEYBOARD_ELEMENT, "#canvas");
+#endif
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) || TTF_Init()) return false;
+#ifdef __EMSCRIPTEN__
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#else
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+#endif
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
         window.reset(SDL_CreateWindow("Hyperbolicraft", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
             test ? 960 : 1280, test ? 600 : 760, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI));
         if (!window) return false;
+#ifndef __EMSCRIPTEN__
         SDL_SetWindowMinimumSize(window.get(), 800, 540);
+#endif
         context = SDL_GL_CreateContext(window.get());
         if (!context) return false;
         SDL_GL_SetSwapInterval(test ? 0 : 1);
@@ -101,28 +136,63 @@ struct Desktop {
         window.reset();
         if (TTF_WasInit()) TTF_Quit();
         SDL_Quit();
+#ifndef __EMSCRIPTEN__
         FcFini();
+#endif
     }
 };
 
 struct Controls {
     InputView view;
+    MobileTouchController mobile;
     bool running{true};
     bool left{};
+    bool jump_requested{};
     std::optional<Block> mining_block;
     Material mining_item{Material::air};
     double progress{};
 };
 
 void capture(const Game& game, const Controls& controls) {
-    SDL_SetRelativeMouseMode(!game.inventory_open && !controls.view.paused ? SDL_TRUE : SDL_FALSE);
+    const bool relative = !game.inventory_open && !controls.view.paused && !controls.view.touch;
+#ifdef __EMSCRIPTEN__
+    report_capture(relative);
+#endif
+    SDL_SetRelativeMouseMode(relative ? SDL_TRUE : SDL_FALSE);
+}
+
+void cancel_input(Controls& controls) {
+    controls.left = false;
+    controls.jump_requested = false;
+    controls.mobile.cancel_all_play_touches();
+    controls.mobile.cancel_inventory_touch();
+}
+
+void pause(Game& game, Controls& controls, bool paused) {
+    controls.view.paused = paused;
+    cancel_input(controls);
+    capture(game, controls);
+}
+
+void input_mode(Game& game, Controls& controls, bool touch) {
+    if (static_cast<bool>(controls.view.touch) == touch) return;
+    cancel_input(controls);
+    controls.view.touch = touch ? &controls.mobile : nullptr;
+    capture(game, controls);
 }
 
 void toggle_inventory(Game& game, Controls& controls) {
     if (game.inventory_open && !game.inventory.close()) return;
     game.inventory_open = !game.inventory_open;
-    controls.left = false;
+    cancel_input(controls);
     capture(game, controls);
+}
+
+void use_target(Game& game, Controls& controls) {
+    if (const auto target = game.target(); target && game.use(*target) && game.inventory_open) {
+        cancel_input(controls);
+        capture(game, controls);
+    }
 }
 
 void pointer(SDL_Window* window, Controls& controls, int x, int y) {
@@ -143,6 +213,53 @@ void click_inventory(Game& game, const Renderer& renderer, const Controls& contr
     }
 }
 
+void inventory_touch(Game& game, SDL_Window* window, const Renderer& renderer, Controls& controls,
+    const std::optional<InventoryTouchClick>& click) {
+    if (!click) return;
+    pointer(window, controls, click->x, click->y);
+    click_inventory(game, renderer, controls, click->button == 2);
+}
+
+void finger_event(Game& game, const Renderer& renderer, Controls& controls,
+    SDL_Window* window, const SDL_TouchFingerEvent& finger) {
+    if (finger.type == SDL_FINGERDOWN) input_mode(game, controls, true);
+    if (!controls.view.touch) return;
+    int width{}, height{};
+    SDL_GetWindowSize(window, &width, &height);
+    controls.mobile.set_viewport(width, height);
+    const TouchPoint2 point{finger.x*width, finger.y*height};
+    const auto control = controls.mobile.layout().hit_test(point);
+    const double now = Seconds(Clock::now().time_since_epoch()).count();
+    if (finger.type == SDL_FINGERDOWN) {
+        if (control == MobileControl::menu || (control == MobileControl::inventory && !controls.view.paused)) {
+            controls.mobile.begin_play_touch(finger.fingerId, point);
+        } else if (!controls.view.paused && game.inventory_open) {
+            controls.mobile.begin_inventory_touch(finger.fingerId, point, now);
+        } else if (!controls.view.paused) {
+            if (control == MobileControl::none) {
+                pointer(window, controls, static_cast<int>(point.x), static_cast<int>(point.y));
+                const int slot = renderer.hotbar_at(controls.view.mouse_x, controls.view.mouse_y);
+                if (slot >= 0) game.inventory.selected = slot;
+            } else {
+                controls.mobile.begin_play_touch(finger.fingerId, point);
+                if (control == MobileControl::jump) controls.jump_requested = true;
+            }
+        }
+    } else if (finger.type == SDL_FINGERMOTION) {
+        controls.mobile.move_play_touch(finger.fingerId, point);
+        if (game.inventory_open) {
+            inventory_touch(game, window, renderer, controls, controls.mobile.move_inventory_touch(finger.fingerId, point));
+            pointer(window, controls, static_cast<int>(point.x), static_cast<int>(point.y));
+        }
+    } else {
+        controls.mobile.end_play_touch(finger.fingerId);
+        if (game.inventory_open) {
+            inventory_touch(game, window, renderer, controls,
+                controls.mobile.end_inventory_touch(finger.fingerId, point, now));
+        }
+    }
+}
+
 void events(Game& game, SDL_Window* window, const Renderer& renderer, Controls& controls) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
@@ -150,24 +267,20 @@ void events(Game& game, SDL_Window* window, const Renderer& renderer, Controls& 
         case SDL_QUIT: controls.running = false; break;
         case SDL_WINDOWEVENT:
             if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
-                controls.left = false;
-                if (!game.inventory_open) controls.view.paused = true;
-                capture(game, controls);
+                if (game.inventory_open) cancel_input(controls);
+                else pause(game, controls, true);
             }
             break;
         case SDL_KEYDOWN:
             if (event.key.repeat) break;
+            input_mode(game, controls, false);
             switch (const auto key = event.key.keysym.sym) {
             case SDLK_ESCAPE:
                 if (game.inventory_open) toggle_inventory(game, controls);
-                else {
-                    controls.view.paused = !controls.view.paused;
-                    controls.left = false;
-                    capture(game, controls);
-                }
+                else pause(game, controls, !controls.view.paused);
                 break;
             case SDLK_q:
-                if (controls.view.paused) controls.running = false;
+                if (controls.view.paused && !controls.view.browser) controls.running = false;
                 break;
             case SDLK_t:
             case SDLK_e:
@@ -175,22 +288,29 @@ void events(Game& game, SDL_Window* window, const Renderer& renderer, Controls& 
                 break;
             case SDLK_F1: controls.view.show_help = !controls.view.show_help; break;
             case SDLK_F3: controls.view.diagnostics = !controls.view.diagnostics; break;
+            case SDLK_SPACE:
+                controls.jump_requested = !controls.view.paused && !game.inventory_open;
+                break;
             default:
                 if (key >= SDLK_1 && key <= SDLK_9) game.inventory.selected = key-SDLK_1;
                 break;
             }
             break;
         case SDL_MOUSEMOTION:
+            if (controls.view.touch) break;
             if (game.inventory_open) pointer(window, controls, event.motion.x, event.motion.y);
             else if (!controls.view.paused) game.look(event.motion.xrel*0.0025, -event.motion.yrel*0.0025);
             break;
         case SDL_MOUSEWHEEL:
+            input_mode(game, controls, false);
             if (!game.inventory_open && !controls.view.paused) {
                 const int next = (game.inventory.selected + 9 - (event.wheel.y % 9)) % 9;
                 game.inventory.selected = next;
             }
             break;
         case SDL_MOUSEBUTTONDOWN:
+            if (event.button.which == SDL_TOUCH_MOUSEID) break;
+            input_mode(game, controls, false);
             if (controls.view.paused) break;
             if (game.inventory_open) {
                 pointer(window, controls, event.button.x, event.button.y);
@@ -199,11 +319,16 @@ void events(Game& game, SDL_Window* window, const Renderer& renderer, Controls& 
                 controls.left = true;
                 controls.progress = 0;
             } else if (event.button.button == SDL_BUTTON_RIGHT) {
-                if (const auto target = game.target(); target && game.use(*target)) capture(game, controls);
+                use_target(game, controls);
             }
             break;
         case SDL_MOUSEBUTTONUP:
             if (event.button.button == SDL_BUTTON_LEFT) controls.left = false;
+            break;
+        case SDL_FINGERDOWN:
+        case SDL_FINGERMOTION:
+        case SDL_FINGERUP:
+            finger_event(game, renderer, controls, window, event.tfinger);
             break;
         default: break;
         }
@@ -211,7 +336,8 @@ void events(Game& game, SDL_Window* window, const Renderer& renderer, Controls& 
 }
 
 void mine(Game& game, Controls& controls, const std::optional<Hit>& target, double elapsed) {
-    if (!controls.left || !target || game.inventory_open || controls.view.paused) {
+    const bool holding = controls.left || (controls.view.touch && controls.mobile.active(MobileControl::mine));
+    if (!holding || !target || game.inventory_open || controls.view.paused) {
         controls.mining_block.reset();
         controls.progress = 0;
     } else {
@@ -231,6 +357,7 @@ void mine(Game& game, Controls& controls, const std::optional<Hit>& target, doub
     controls.view.mining = controls.progress;
 }
 
+#ifndef __EMSCRIPTEN__
 void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
     std::filesystem::create_directories(config.smoke);
     Game game(config.seed);
@@ -403,21 +530,32 @@ void smoke(const Options& config, SDL_Window* window, Renderer& renderer) {
         << " s for 110 frames, p95 " << timings[104] << " ms.\n";
 }
 
-void play(const Options& config, SDL_Window* window, Renderer& renderer) {
-    const WorldLock lock(config.save);
-    auto game = load_game(config.save, config.seed);
+#endif
+
+struct Session {
+    Game game;
+    SDL_Window* window;
+    Renderer& renderer;
     Controls controls;
-    controls.view.show_help = true;
-    capture(game, controls);
-    constexpr double fixed = 1.0/120;
+    constexpr static double fixed = 1.0/120;
     double accumulator{};
-    auto last = Clock::now();
-    auto autosave = last;
-    auto frame_sample = last;
+    Clock::time_point last{Clock::now()};
+    Clock::time_point frame_sample{last};
     unsigned frames{};
-    std::optional<Hit> target;
-    while (controls.running) {
+
+    Session(Game initial, SDL_Window* surface, Renderer& display)
+        : game(std::move(initial)), window(surface), renderer(display) {
+        controls.view.show_help = true;
+    }
+
+    void frame() {
+        if (controls.view.touch) {
+            int width{}, height{};
+            SDL_GetWindowSize(window, &width, &height);
+            controls.mobile.set_viewport(width, height);
+        }
         events(game, window, renderer, controls);
+        if (!controls.running) return;
         const auto now = Clock::now();
         const double elapsed = std::clamp(Seconds(now-last).count(), 0.0, .05);
         last = now;
@@ -426,37 +564,180 @@ void play(const Options& config, SDL_Window* window, Renderer& renderer) {
             frames = 0;
             frame_sample = now;
         }
+        if (controls.view.touch) {
+            const auto actions = controls.mobile.consume_one_shots();
+            if (actions.menu) {
+                if (game.inventory_open) toggle_inventory(game, controls);
+                else pause(game, controls, !controls.view.paused);
+            } else if (actions.inventory && !controls.view.paused) {
+                toggle_inventory(game, controls);
+            } else if (actions.place && !controls.view.paused && !game.inventory_open) {
+                use_target(game, controls);
+            }
+            if (game.inventory_open) {
+                const double seconds = Seconds(now.time_since_epoch()).count();
+                inventory_touch(game, window, renderer, controls, controls.mobile.poll_inventory_click(seconds));
+            }
+        }
+
+        std::optional<Hit> target;
         if (!controls.view.paused && !game.inventory_open) {
-            const auto* keys = SDL_GetKeyboardState(nullptr);
-            const Move move{static_cast<double>(keys[SDL_SCANCODE_D]-keys[SDL_SCANCODE_A]),
-                static_cast<double>(keys[SDL_SCANCODE_W]-keys[SDL_SCANCODE_S]),
-                keys[SDL_SCANCODE_SPACE] != 0, keys[SDL_SCANCODE_LSHIFT] != 0};
             accumulator += elapsed;
+            const auto* keys = SDL_GetKeyboardState(nullptr);
+            Move move{static_cast<double>(keys[SDL_SCANCODE_D]-keys[SDL_SCANCODE_A]),
+                static_cast<double>(keys[SDL_SCANCODE_W]-keys[SDL_SCANCODE_S]),
+                keys[SDL_SCANCODE_SPACE] != 0,
+                keys[SDL_SCANCODE_R] != 0,
+                keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]};
+            if (controls.view.touch) {
+                const auto input = controls.mobile.gameplay_input();
+                move = {input.right_axis, input.forward_axis, input.jump, input.sprint, input.sneak};
+                const auto look = controls.mobile.consume_look_delta(static_cast<float>(elapsed));
+                if (look.x || look.y) game.look(look.x*.0025, -look.y*.0025);
+            }
+            move.jump = move.jump || controls.jump_requested;
             while (accumulator >= fixed) {
                 game.tick(move, fixed);
                 accumulator -= fixed;
+                controls.jump_requested = false;
             }
             target = game.target();
         } else {
             accumulator = 0;
-            target.reset();
         }
         mine(game, controls, target, elapsed);
         renderer.draw(game, target, controls.view);
         SDL_GL_SwapWindow(window);
         renderer.observe_frame(Seconds(Clock::now()-now).count());
+#ifndef __EMSCRIPTEN__
+        if (elapsed < .004) SDL_Delay(1);
+#endif
+    }
+};
+
+#ifndef __EMSCRIPTEN__
+void play(const Options& config, SDL_Window* window, Renderer& renderer) {
+    const WorldLock lock(config.save);
+    Session session(load_game(config.save, config.seed), window, renderer);
+    capture(session.game, session.controls);
+    auto autosave = Clock::now();
+    while (session.controls.running) {
+        session.frame();
+        const auto now = session.last;
         if (now-autosave > std::chrono::seconds(20)) {
-            save_game(config.save, game);
+            save_game(config.save, session.game);
             autosave = now;
         }
-        if (elapsed < .004) SDL_Delay(1);
     }
-    save_game(config.save, game);
+    save_game(config.save, session.game);
 }
+#endif
+
+#ifdef __EMSCRIPTEN__
+struct Browser {
+    Desktop desktop;
+    std::unique_ptr<Renderer> renderer;
+    std::unique_ptr<Session> session;
+    bool ready{};
+    bool started{};
+    bool observe{};
+};
+
+Browser browser;
+
+void browser_frame() {
+    try {
+        auto& session = *browser.session;
+        session.frame();
+        const auto stats = session.renderer.stats();
+        if (!browser.ready && stats.columns > 0) {
+            browser.ready = true;
+            EM_ASM({ Module.onGameReady?.(); });
+        }
+        if (browser.observe) {
+            const auto& player = session.game.player;
+            report_frame(static_cast<int>(stats.columns), session.controls.view.paused, session.game.inventory_open,
+                static_cast<bool>(session.controls.view.touch), session.game.inventory.selected, player.sneaking,
+                player.feet.relative_to(ground_layer), player.pitch, player.view[1][0], player.view[2][0],
+                static_cast<std::uint32_t>(TileHash{}(player.tile.center)),
+                static_cast<int>(session.game.world.revision()), session.game.inventory.cursor.count,
+                session.game.inventory.held().count, static_cast<int>(session.game.inventory.station),
+                session.game.inventory.result().count);
+        }
+    } catch (const std::exception& error) {
+        emscripten_cancel_main_loop();
+        report_error(error.what());
+    }
+}
+#endif
 
 }  // namespace
 }  // namespace hc
 
+#ifdef __EMSCRIPTEN__
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE void hc_begin(int touch) {
+    auto& browser = hc::browser;
+    if (!browser.ready || browser.started) return;
+    browser.started = true;
+    auto& session = *browser.session;
+    hc::input_mode(session.game, session.controls, touch != 0);
+    hc::pause(session.game, session.controls, false);
+}
+
+EMSCRIPTEN_KEEPALIVE int hc_pointer(int touch) {
+    auto& browser = hc::browser;
+    if (!browser.started) return 0;
+    auto& session = *browser.session;
+    hc::input_mode(session.game, session.controls, touch != 0);
+    if (!touch && session.controls.view.paused && !session.game.inventory_open) {
+        hc::pause(session.game, session.controls, false);
+        return 1;
+    }
+    return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void hc_lost_focus() {
+    if (auto& session = hc::browser.session) {
+        SDL_ResetKeyboard();
+        if (session->game.inventory_open) hc::cancel_input(session->controls);
+        else hc::pause(session->game, session->controls, true);
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE void hc_cancel_touch() {
+    if (auto& session = hc::browser.session) hc::cancel_input(session->controls);
+}
+
+EMSCRIPTEN_KEEPALIVE void hc_resize(int width, int height) {
+    auto* window = hc::browser.desktop.window.get();
+    if (window && width > 0 && height > 0) SDL_SetWindowSize(window, width, height);
+}
+
+EMSCRIPTEN_KEEPALIVE void hc_stop() {
+    emscripten_cancel_main_loop();
+}
+
+}
+
+int main() {
+    try {
+        auto& browser = hc::browser;
+        if (!browser.desktop.init(false)) throw std::runtime_error(SDL_GetError());
+        auto* window = browser.desktop.window.get();
+        browser.renderer = std::make_unique<hc::Renderer>(window, hc::assets());
+        browser.session = std::make_unique<hc::Session>(hc::Game(hc::default_seed), window, *browser.renderer);
+        browser.session->controls.view.browser = true;
+        browser.session->controls.view.paused = true;
+        browser.observe = EM_ASM_INT({ return typeof Module.onGameFrame === 'function'; });
+        emscripten_set_main_loop(hc::browser_frame, 0, false);
+    } catch (const std::exception& error) {
+        hc::report_error(error.what());
+        return 1;
+    }
+}
+#else
 int main(int argc, char** argv) {
     try {
         const auto config = hc::options(argc, argv);
@@ -477,3 +758,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+#endif

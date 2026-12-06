@@ -146,12 +146,18 @@ bool Game::intersects(const Player& candidate) {
     return collision(candidate).has_value();
 }
 
-void Game::move_horizontally(double right, double forward) {
+bool Game::supported(const Player& candidate) {
+    auto below = candidate;
+    below.feet = below.feet.shifted(-0.002);
+    return intersects(below);
+}
+
+void Game::move_horizontally(double right, double forward, bool stay_supported) {
     for (int contact_index = 0; contact_index < 3; ++contact_index) {
         if (std::hypot(right, forward) < 1e-7) return;
         auto candidate = displaced(player, right, forward);
         auto contact = collision(candidate);
-        if (!contact) {
+        if (!contact && (!stay_supported || supported(candidate))) {
             player = std::move(candidate);
             return;
         }
@@ -164,7 +170,8 @@ void Game::move_horizontally(double right, double forward) {
         for (int step = 0; step < 8; ++step) {
             const double fraction = (clear+blocked)*0.5;
             candidate = displaced(player, right*fraction, forward*fraction);
-            if (const auto hit = collision(candidate)) {
+            const auto hit = collision(candidate);
+            if (hit || (stay_supported && !supported(candidate))) {
                 blocked = fraction;
                 contact = hit;
             } else {
@@ -173,6 +180,7 @@ void Game::move_horizontally(double right, double forward) {
             }
         }
         player = std::move(accepted);
+        if (!contact) return;
         right *= 1-clear;
         forward *= 1-clear;
         const auto [n_right, n_forward] = *contact;
@@ -184,21 +192,21 @@ void Game::move_horizontally(double right, double forward) {
 }
 
 void Game::tick(Move move, double seconds) {
+    player.sneaking = move.sneak;
     const auto chest = player.feet.shifted(0.85);
     const bool swimming = world.get(player.tile, chest.layer) == Material::water;
     const double magnitude = std::max(1.0, std::hypot(move.right, move.forward));
-    const double walk_speed = move.sprint ? 6.1 : 4.4;
+    const double walk_speed = move.sneak ? 4.4*0.35 : (move.sprint ? 6.1 : 4.4);
     const double speed = (swimming ? 2.9 : walk_speed)*seconds/magnitude;
-    move_horizontally(move.right*speed, move.forward*speed);
+    move_horizontally(move.right*speed, move.forward*speed,
+        move.sneak && player.grounded && !move.jump && !swimming && supported(player));
 
     if (move.jump && player.grounded && !swimming) {
         player.vertical_speed = std::sqrt(2*gravity*jump_height);
         player.grounded = false;
     }
     if (player.grounded && (!swimming || !move.jump)) {
-        auto support = player;
-        support.feet = support.feet.shifted(-0.002);
-        if (intersects(support)) return;
+        if (supported(player)) return;
         player.grounded = false;
     }
 
@@ -236,7 +244,7 @@ void Game::tick(Move move, double seconds) {
 
 std::optional<Hit> Game::target(double max_reach) {
     auto tile = player.tile;
-    const Height eye = player.feet.shifted(eye_height);
+    const Height eye = player.feet.shifted(player.camera_height());
     std::int64_t layer = eye.layer;
     Vec origin = column(player.view, 0);
     Vec direction = column(player.view, 2);
