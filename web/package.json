@@ -1,0 +1,6 @@
+{
+  "name": "hyperbolicraft-browser-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "playwright-core": "1.56.1" }
+}
